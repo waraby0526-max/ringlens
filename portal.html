@@ -1,0 +1,1129 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
+<title>輪ポータル — 仮想ルームに開くパススルーの穴</title>
+<style>
+  html, body { margin:0; padding:0; height:100%; overflow:hidden;
+    font-family:"Hiragino Kaku Gothic ProN","Noto Sans JP",sans-serif; color:#f3ead9;
+    /* PCプレビューで「穴の向こう」に見える“外”の代わり */
+    background:
+      radial-gradient(1200px 700px at 70% 20%, #ffe9a8 0%, rgba(255,233,168,0) 60%),
+      radial-gradient(900px 600px at 20% 80%, #7fb069 0%, rgba(127,176,105,0) 55%),
+      linear-gradient(180deg, #8ecae6 0%, #a8d5a2 55%, #5b8c5a 100%);
+  }
+  #app { position:fixed; inset:0; }
+  #app canvas { display:block; }
+  #ui { position:fixed; top:14px; left:14px; z-index:10; max-width:min(86vw,360px);
+    background:rgba(20,16,10,.68); border:1px solid rgba(243,234,217,.25); border-radius:12px;
+    padding:12px 14px; backdrop-filter:blur(4px); line-height:1.55; }
+  #ui h1 { font-size:16px; margin:0 0 4px; letter-spacing:.03em; }
+  #ui p { font-size:12.5px; margin:0 0 6px; opacity:.92; }
+  #status { font-size:12.5px; margin-top:6px; color:#ffe9b0; font-variant-numeric:tabular-nums; }
+  .btns { display:flex; flex-wrap:wrap; gap:6px; margin-top:8px; }
+  button { background:#2e4a3f; color:#eafff3; border:1px solid rgba(255,255,255,.25); border-radius:9px;
+    padding:7px 10px; font-size:12.5px; cursor:pointer; }
+  button:disabled { opacity:.45; cursor:default; }
+  button.sub { background:rgba(255,255,255,.10); color:#f3ead9; }
+  #hint { position:fixed; left:50%; bottom:16px; transform:translateX(-50%); z-index:10; font-size:12px;
+    background:rgba(20,16,10,.6); padding:7px 12px; border-radius:9px; border:1px solid rgba(243,234,217,.18); }
+</style>
+<script type="importmap">
+{ "imports": {
+  "three": "https://unpkg.com/three@0.160.0/build/three.module.js",
+  "three/addons/": "https://unpkg.com/three@0.160.0/examples/jsm/"
+} }
+</script>
+</head>
+<body>
+<div id="app"></div>
+<div id="ui">
+  <h1>輪ポータル 🌀</h1>
+  <p>仮想ルームの中で手で輪を作ると、その場所に穴が開いて、向こうの現実（パススルー）が見えます。輪をほどくと穴は閉じます。両手のひらを合わせてから開くと、その間が四角い窓になってパススルーになります（Quest専用）。奥の壁のスクリーンでは短い海の映像がループ再生します。「ゲーム開始」を押すと裏世界モード: ポータルの中が現実ではなく裏世界に変わり、化け物が近づいてきます。親指を立てるとセンサーで居場所が分かり、ポータルを重ね続けると退治できます。ゲージ制 (丸=安い / 四角=高い)。</p>
+  <div class="btns">
+    <button id="btnAR">Questで始める (AR)</button>
+    <button id="btnPC" class="sub">PCプレビュー</button>
+    <button id="btnVideo" class="sub">動画を差し替える</button>
+    <button id="btnGame" class="sub">ゲーム開始</button>
+    <input type="file" id="fileVideo" accept="video/*" style="display:none">
+  </div>
+  <div id="status">準備中…</div>
+</div>
+<div id="hint">PCプレビュー: マウスが輪です。ホイールで大きさ変更</div>
+
+<script type="module">
+import * as THREE from 'three';
+import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
+import { clone as skeletonClone } from 'three/addons/utils/SkeletonUtils.js';
+
+const $ = id => document.getElementById(id);
+const statusEl = $('status');
+function setStatus(s){ statusEl.textContent = s; }
+const dbg = { open: 0, mode: 'boot', ringSeen: false, blend: '?' };
+window.__portal = dbg;
+
+// ================= 基本セットアップ =================
+const renderer = new THREE.WebGLRenderer({ antialias: true, alpha: true });
+renderer.setPixelRatio(devicePixelRatio);
+renderer.setSize(innerWidth, innerHeight);
+renderer.setClearColor(0x000000, 0); // 透明 = パススルー (AR) / ページ背景 (PC)
+renderer.xr.enabled = true;
+renderer.xr.setReferenceSpaceType('local-floor');
+$('app').appendChild(renderer.domElement);
+
+const scene = new THREE.Scene();
+const camera = new THREE.PerspectiveCamera(68, innerWidth / innerHeight, 0.05, 60);
+camera.position.set(0, 1.55, 3.1);
+
+scene.add(new THREE.AmbientLight(0xfff2dd, 0.85));
+const sun = new THREE.DirectionalLight(0xffffff, 1.1);
+sun.position.set(2.5, 4.5, 2.0);
+scene.add(sun);
+const lampLight = new THREE.PointLight(0xffc37a, 12, 8, 1.8);
+lampLight.position.set(0, 2.25, -0.6);
+scene.add(lampLight);
+
+// ================= 仮想ルーム =================
+function box(w, h, d, color, x, y, z, ry = 0){
+  const m = new THREE.Mesh(new THREE.BoxGeometry(w, h, d),
+    new THREE.MeshStandardMaterial({ color, roughness: 0.9, metalness: 0 }));
+  m.position.set(x, y, z); m.rotation.y = ry;
+  scene.add(m); return m;
+}
+function plane(w, h, color, x, y, z, rx = 0, ry = 0){
+  const m = new THREE.Mesh(new THREE.PlaneGeometry(w, h),
+    new THREE.MeshStandardMaterial({ color, roughness: 0.95, metalness: 0 }));
+  m.position.set(x, y, z); m.rotation.x = rx; m.rotation.y = ry;
+  scene.add(m); return m;
+}
+function buildRoom(){
+  plane(8, 8, 0x6b5138, 0, 0, 0, -Math.PI / 2);              // 床
+  plane(8, 8, 0x4a4238, 0, 2.75, 0, Math.PI / 2);            // 天井
+  plane(8, 2.75, 0xb8a58c, 0, 1.375, -3.2);                  // 奥の壁
+  plane(8, 2.75, 0xa89378, 0, 1.375, 3.8, 0, Math.PI);       // 後ろの壁
+  plane(8, 2.75, 0xab957a, -3.4, 1.375, 0, 0, Math.PI / 2);  // 左の壁
+  plane(8, 2.75, 0xab957a, 3.4, 1.375, 0, 0, -Math.PI / 2);  // 右の壁
+  plane(3.6, 2.2, 0x7d6647, 0, 0.012, -1.2, -Math.PI / 2);   // ラグ
+  // ソファ (右の壁沿いに移動: スクリーン前を開ける)
+  box(0.85, 0.45, 1.9, 0x51624f, 2.9, 0.30, 0.6);
+  box(0.22, 0.65, 1.9, 0x51624f, 3.26, 0.80, 0.6);
+  box(0.85, 0.35, 0.22, 0x46573f, 2.9, 0.62, -0.42);
+  box(0.85, 0.35, 0.22, 0x46573f, 2.9, 0.62, 1.62);
+  // テーブル
+  box(1.1, 0.06, 0.6, 0x54432c, 0, 0.42, -1.25);
+  box(0.08, 0.40, 0.08, 0x3c2f1e, -0.48, 0.20, -1.45);
+  box(0.08, 0.40, 0.08, 0x3c2f1e, 0.48, 0.20, -1.45);
+  box(0.08, 0.40, 0.08, 0x3c2f1e, -0.48, 0.20, -1.05);
+  box(0.08, 0.40, 0.08, 0x3c2f1e, 0.48, 0.20, -1.05);
+  // 本棚 (左)
+  box(0.35, 1.8, 1.4, 0x4c3a26, -3.05, 0.9, -0.8);
+  for (let i = 0; i < 4; i++)
+    box(0.30, 0.05, 1.28, 0x6a5136, -3.03, 0.35 + i * 0.42, -0.8);
+  for (let i = 0; i < 9; i++)
+    box(0.20, 0.30, 0.06 + (i % 3) * 0.02, [0x9c4a3c, 0x3c5a7a, 0x7a6a3a, 0x5d7a4a][i % 4],
+      -3.02, 0.53 + Math.floor(i / 5) * 0.42, -1.28 + (i % 5) * 0.24);
+  // ペンダントランプ
+  box(0.03, 0.5, 0.03, 0x222222, 0, 2.5, -0.6);
+  const bulb = new THREE.Mesh(new THREE.SphereGeometry(0.09, 20, 14),
+    new THREE.MeshBasicMaterial({ color: 0xffd9a0 }));
+  bulb.position.set(0, 2.22, -0.6); scene.add(bulb);
+  // 映画ポスター (奥の壁)
+  const cv = document.createElement('canvas'); cv.width = 256; cv.height = 384;
+  const g = cv.getContext('2d');
+  const grad = g.createLinearGradient(0, 0, 0, 384);
+  grad.addColorStop(0, '#1d3557'); grad.addColorStop(0.6, '#457b9d'); grad.addColorStop(1, '#f4a261');
+  g.fillStyle = grad; g.fillRect(0, 0, 256, 384);
+  g.fillStyle = '#ffe9b0'; g.beginPath(); g.arc(190, 90, 34, 0, 7); g.fill();
+  g.fillStyle = 'rgba(10,15,25,0.85)';
+  g.beginPath(); g.moveTo(0, 384); g.lineTo(90, 220); g.lineTo(150, 384); g.fill();
+  g.beginPath(); g.moveTo(90, 384); g.lineTo(190, 250); g.lineTo(256, 384); g.fill();
+  g.fillStyle = '#ffffff'; g.font = 'bold 30px sans-serif'; g.textAlign = 'center';
+  g.fillText('C I N E M A', 128, 330);
+  g.font = '15px sans-serif'; g.fillStyle = 'rgba(255,255,255,0.85)';
+  g.fillText('- a quiet room -', 128, 356);
+  const posterTex = new THREE.CanvasTexture(cv);
+  const poster = new THREE.Mesh(new THREE.PlaneGeometry(0.95, 1.42),
+    new THREE.MeshStandardMaterial({ map: posterTex, roughness: 0.85 }));
+  poster.position.set(-1.7, 1.62, -3.18); scene.add(poster);
+  box(1.03, 1.50, 0.03, 0x2e2118, -1.7, 1.62, -3.20);
+  // 窓枠の飾り (右の壁) — 本物の穴は手の輪だけ
+  box(1.3, 1.1, 0.04, 0x2e2118, 3.37, 1.6, -0.9, Math.PI / 2);
+  plane(1.2, 1.0, 0x20262c, 3.35, 1.6, -0.9, 0, -Math.PI / 2);
+}
+buildRoom();
+
+// ================= ムービースクリーン (奥の壁) =================
+const videoEl = document.createElement('video');
+videoEl.src = 'room_movie.mp4?v=3';
+videoEl.loop = true; videoEl.muted = true; videoEl.playsInline = true;
+videoEl.setAttribute('playsinline', '');
+const videoTex = new THREE.VideoTexture(videoEl);
+videoTex.colorSpace = THREE.SRGBColorSpace;
+box(2.32, 1.36, 0.04, 0x14100c, 0.85, 1.58, -3.20);
+const screenMesh = new THREE.Mesh(new THREE.PlaneGeometry(2.2, 1.2375),
+  new THREE.MeshBasicMaterial({ map: videoTex }));
+screenMesh.position.set(0.85, 1.58, -3.17);
+scene.add(screenMesh);
+function tryPlayVideo(){ const p = videoEl.play(); if (p && p.catch) p.catch(() => {}); }
+addEventListener('pointerdown', tryPlayVideo);
+// 動画の差し替え (端末内のファイルを選ぶ。ARに入る前に選んでおく)
+videoEl.addEventListener('loadedmetadata', () => {
+  const a = videoEl.videoWidth / Math.max(1, videoEl.videoHeight);
+  const base = 16 / 9;
+  if (a > base) screenMesh.scale.set(1, base / a, 1);
+  else screenMesh.scale.set(a / base, 1, 1);
+});
+$('btnVideo').addEventListener('click', () => $('fileVideo').click());
+$('fileVideo').addEventListener('change', e => {
+  const f = e.target.files && e.target.files[0];
+  if (!f) return;
+  videoEl.src = URL.createObjectURL(f);
+  videoEl.loop = true;
+  tryPlayVideo();
+  setStatus('動画を差し替えました: ' + f.name);
+});
+
+// ================= 裏世界レイヤー (ポータルの中だけ見える) =================
+const U = {
+  uPortalActive: { value: 0 },
+  uPortalMode: { value: 1 },
+  uPortalCenter: { value: new THREE.Vector3() },
+  uPortalRight: { value: new THREE.Vector3(1, 0, 0) },
+  uPortalUp: { value: new THREE.Vector3(0, 1, 0) },
+  uPortalRadX: { value: 0.2 },
+  uPortalRadY: { value: 0.2 },
+};
+function udClip(mat){
+  // 裏世界はポータルの穴あけ (renderOrder 10) より後に描く必要があるため透明扱いにする
+  mat.transparent = true;
+  mat.onBeforeCompile = sh => {
+    Object.assign(sh.uniforms, U);
+    sh.vertexShader = sh.vertexShader
+      .replace('#include <common>', `#include <common>
+        uniform vec3 uPortalCenter; uniform vec3 uPortalRight; uniform vec3 uPortalUp;
+        uniform float uPortalRadX; uniform float uPortalRadY;
+        varying vec2 vFNdc; varying vec2 vCNdc; varying vec2 vRNdc;`)
+      .replace('#include <project_vertex>', `#include <project_vertex>
+        vec4 _pc = projectionMatrix * viewMatrix * vec4(uPortalCenter, 1.0);
+        vec4 _pr = projectionMatrix * viewMatrix * vec4(uPortalCenter + uPortalRight * uPortalRadX, 1.0);
+        vec4 _pu = projectionMatrix * viewMatrix * vec4(uPortalCenter + uPortalUp * uPortalRadY, 1.0);
+        vCNdc = _pc.xy / _pc.w;
+        vRNdc = vec2(length((_pr.xy / _pr.w) - vCNdc), length((_pu.xy / _pu.w) - vCNdc));
+        vFNdc = gl_Position.xy / gl_Position.w;`);
+    sh.fragmentShader = sh.fragmentShader
+      .replace('#include <common>', `#include <common>
+        uniform float uPortalActive; uniform float uPortalMode;
+        varying vec2 vFNdc; varying vec2 vCNdc; varying vec2 vRNdc;`)
+      .replace('#include <clipping_planes_fragment>', `
+        if (uPortalActive < 0.5) discard;
+        { vec2 _d = vFNdc - vCNdc; vec2 _dn = _d / max(vRNdc, vec2(1e-5));
+          bool _in = (uPortalMode < 1.5) ? (dot(_dn, _dn) <= 1.0)
+                                         : (abs(_dn.x) <= 1.0 && abs(_dn.y) <= 1.0);
+          if (!_in) discard; }
+        #include <clipping_planes_fragment>`);
+  };
+  return mat;
+}
+function udBox(w, h, d, color, x, y, z){
+  const m = new THREE.Mesh(new THREE.BoxGeometry(w, h, d),
+    udClip(new THREE.MeshStandardMaterial({ color, roughness: 1 })));
+  m.position.set(x, y, z); m.renderOrder = 13; scene.add(m); return m;
+}
+function udPlane(w, h, color, x, y, z, rx = 0, ry = 0){
+  const m = new THREE.Mesh(new THREE.PlaneGeometry(w, h),
+    udClip(new THREE.MeshStandardMaterial({ color, roughness: 1, side: THREE.DoubleSide })));
+  m.position.set(x, y, z); m.rotation.x = rx; m.rotation.y = ry;
+  m.renderOrder = 13; scene.add(m); return m;
+}
+let ashPoints = null;
+function buildUpsideDown(){
+  const WALL = 0x232733, WALL2 = 0x1d2129, FLOOR = 0x14161c, DARK = 0x101216;
+  udPlane(8, 8, FLOOR, 0, 0.005, 0, -Math.PI / 2);
+  udPlane(8, 8, DARK, 0, 2.745, 0, Math.PI / 2);
+  udPlane(8, 2.75, WALL, 0, 1.375, -3.19);
+  udPlane(8, 2.75, WALL2, 0, 1.375, 3.79, 0, Math.PI);
+  udPlane(8, 2.75, WALL2, -3.39, 1.375, 0, 0, Math.PI / 2);
+  udPlane(8, 2.75, WALL2, 3.39, 1.375, 0, 0, -Math.PI / 2);
+  // ソファ (右壁)・テーブル・本棚 の裏側版
+  udBox(0.85, 0.45, 1.9, 0x151a17, 2.9, 0.30, 0.6);
+  udBox(0.22, 0.65, 1.9, 0x12160f, 3.26, 0.80, 0.6);
+  udBox(1.1, 0.06, 0.6, 0x17130e, 0, 0.42, -1.25);
+  udBox(0.35, 1.8, 1.4, 0x131009, -3.05, 0.9, -0.8);
+  // 裏ポスター (赤い月)
+  const cv = document.createElement('canvas'); cv.width = 256; cv.height = 384;
+  const g = cv.getContext('2d');
+  g.fillStyle = '#0b0d14'; g.fillRect(0, 0, 256, 384);
+  g.fillStyle = '#a31621'; g.beginPath(); g.arc(128, 150, 62, 0, 7); g.fill();
+  g.fillStyle = '#05070c';
+  g.beginPath(); g.moveTo(0, 384); g.lineTo(90, 240); g.lineTo(150, 384); g.fill();
+  g.beginPath(); g.moveTo(90, 384); g.lineTo(190, 268); g.lineTo(256, 384); g.fill();
+  g.fillStyle = '#c8ccd4'; g.font = 'bold 27px sans-serif'; g.textAlign = 'center';
+  g.fillText('U P S I D E', 128, 330);
+  g.fillText('D O W N', 128, 360);
+  const tex = new THREE.CanvasTexture(cv);
+  const p = new THREE.Mesh(new THREE.PlaneGeometry(0.95, 1.42),
+    udClip(new THREE.MeshStandardMaterial({ map: tex, roughness: 1 })));
+  p.position.set(-1.7, 1.62, -3.17); scene.add(p);
+  // 裏スクリーン (暗赤色にうっすら)
+  const s = new THREE.Mesh(new THREE.PlaneGeometry(2.2, 1.2375),
+    udClip(new THREE.MeshBasicMaterial({ color: 0x3d0a10 })));
+  s.position.set(0.85, 1.58, -3.16); scene.add(s);
+  // ランプ (赤い光球)
+  const bulb = new THREE.Mesh(new THREE.SphereGeometry(0.09, 16, 12),
+    udClip(new THREE.MeshBasicMaterial({ color: 0xd42a33 })));
+  bulb.position.set(0, 2.22, -0.6); scene.add(bulb);
+  // 舞う灰
+  const N = 260, pos = new Float32Array(N * 3);
+  for (let i = 0; i < N; i++){
+    pos[i * 3] = THREE.MathUtils.randFloatSpread(6.4);
+    pos[i * 3 + 1] = Math.random() * 2.6;
+    pos[i * 3 + 2] = THREE.MathUtils.randFloat(-3.0, 3.4);
+  }
+  const geo = new THREE.BufferGeometry();
+  geo.setAttribute('position', new THREE.BufferAttribute(pos, 3));
+  ashPoints = new THREE.Points(geo, udClip(new THREE.PointsMaterial({
+    color: 0x9aa3ad, size: 0.02, sizeAttenuation: true, transparent: true, opacity: 0.8 })));
+  ashPoints.renderOrder = 13;
+  scene.add(ashPoints);
+}
+buildUpsideDown();
+
+// ================= ポータル (穴) =================
+const punchMat = new THREE.MeshBasicMaterial({ color: 0x000000 });
+punchMat.blending = THREE.CustomBlending;
+punchMat.blendEquation = THREE.AddEquation;
+punchMat.blendSrc = THREE.ZeroFactor;
+punchMat.blendDst = THREE.ZeroFactor;
+punchMat.blendSrcAlpha = THREE.ZeroFactor;
+punchMat.blendDstAlpha = THREE.ZeroFactor;
+punchMat.depthWrite = false;
+punchMat.side = THREE.DoubleSide;
+
+const portal = new THREE.Group();
+const disc = new THREE.Mesh(new THREE.CircleGeometry(1, 48), punchMat);
+disc.renderOrder = 10;
+portal.add(disc);
+const rim = new THREE.Mesh(new THREE.RingGeometry(0.94, 1.05, 48),
+  new THREE.MeshBasicMaterial({ color: 0x67e8f9, transparent: true, opacity: 0.85, side: THREE.DoubleSide, depthWrite: false }));
+rim.renderOrder = 14;
+portal.add(rim);
+const linePts = [];
+for (let i = 0; i <= 48; i++){
+  const a = i / 48 * Math.PI * 2;
+  linePts.push(new THREE.Vector3(Math.cos(a), Math.sin(a), 0));
+}
+const ringLine = new THREE.Line(new THREE.BufferGeometry().setFromPoints(linePts),
+  new THREE.LineBasicMaterial({ color: 0xa5f3fc, transparent: true, opacity: 0.95 }));
+ringLine.renderOrder = 15;
+portal.add(ringLine);
+portal.visible = false;
+scene.add(portal);
+
+// ================= 手のひらウィンドウ (合わせて開くと間がパススルー) =================
+const winPunch = new THREE.Mesh(new THREE.BufferGeometry(), punchMat);
+winPunch.renderOrder = 10;
+winPunch.frustumCulled = false;
+winPunch.geometry.setAttribute('position', new THREE.BufferAttribute(new Float32Array(4 * 3), 3));
+winPunch.geometry.setIndex([0, 1, 2, 0, 2, 3]);
+const winFrame = new THREE.Line(
+  new THREE.BufferGeometry().setFromPoints([new THREE.Vector3(), new THREE.Vector3(), new THREE.Vector3(), new THREE.Vector3(), new THREE.Vector3()]),
+  new THREE.LineBasicMaterial({ color: 0xfcd34d, transparent: true, opacity: 0.95 }));
+winFrame.renderOrder = 15;
+winFrame.frustumCulled = false;
+const winGroup = new THREE.Group();
+winGroup.add(winPunch); winGroup.add(winFrame);
+winGroup.visible = false;
+scene.add(winGroup);
+
+let winOpen = 0, palmState = 'idle', lastPalmSeen = 0;
+const palm = { L: null, R: null };
+const winC = new THREE.Vector3(), winR = new THREE.Vector3(1, 0, 0), winU = new THREE.Vector3(0, 1, 0);
+let winHW = 0.2, winH = 0.15;
+let portalSuppressed = false;
+function readPalm(frame, inputSource, refSpace){
+  if (!inputSource.hand) return null;
+  const h = inputSource.hand;
+  if (!jointPos(frame, h, 'wrist', refSpace, _v.e)) return null;
+  if (!jointPos(frame, h, 'middle-finger-metacarpal', refSpace, _v.f)) return null;
+  return _v.e.clone().add(_v.f).multiplyScalar(0.5);
+}
+const _mid = new THREE.Vector3(), _ax = new THREE.Vector3(), _ay = new THREE.Vector3(), _vd = new THREE.Vector3();
+function updateWindow(dt, frame, refSpace, now){
+  palm.L = null; palm.R = null;
+  for (const src of frame.session.inputSources){
+    const p = readPalm(frame, src, refSpace);
+    if (!p) continue;
+    if (src.handedness === 'left') palm.L = p; else if (src.handedness === 'right') palm.R = p;
+  }
+  const both = !!(palm.L && palm.R);
+  if (both){
+    lastPalmSeen = now;
+    const d = palm.L.distanceTo(palm.R);
+    if (palmState === 'idle' && d < 0.095) palmState = 'armed';
+    else if (palmState === 'armed' && d > 0.15) palmState = 'open';
+    else if (palmState === 'open' && d < 0.095) palmState = 'locked';
+    else if (palmState === 'locked' && d > 0.25) palmState = 'idle';
+  } else if (now - lastPalmSeen > 900) palmState = 'idle';
+
+  const target = (!portalSuppressed && palmState === 'open' && both) ? 1 : 0;
+  const k = 1 - Math.exp(-dt * 7);
+  winOpen += (target - winOpen) * k;
+  dbg.palm = palmState;
+  if (!both){ winGroup.visible = winOpen >= 0.02; return; }
+  if (winOpen < 0.02 && target === 0){ winGroup.visible = false; winOpen = 0; return; }
+  winGroup.visible = true;
+  _mid.copy(palm.L).add(palm.R).multiplyScalar(0.5);
+  _ax.copy(palm.R).sub(palm.L);
+  const w = Math.max(0.05, _ax.length() / 2);
+  _ax.normalize();
+  _vd.copy(_mid).sub(headPos).normalize();
+  _ay.crossVectors(_vd, _ax).normalize();
+  const e = 0.25 + 0.75 * winOpen;
+  const h = Math.min(0.26, 0.10 + w * 0.16) * e;
+  const hw = w * e;
+  winC.copy(_mid); winR.copy(_ax); winU.copy(_ay); winHW = hw; winH = h;
+  const c = [
+    _mid.clone().addScaledVector(_ax, -hw).addScaledVector(_ay, -h),
+    _mid.clone().addScaledVector(_ax, hw).addScaledVector(_ay, -h),
+    _mid.clone().addScaledVector(_ax, hw).addScaledVector(_ay, h),
+    _mid.clone().addScaledVector(_ax, -hw).addScaledVector(_ay, h),
+  ];
+  const posAttr = winPunch.geometry.getAttribute('position');
+  c.forEach((p, i) => posAttr.setXYZ(i, p.x, p.y, p.z));
+  posAttr.needsUpdate = true;
+  const fp = winFrame.geometry.getAttribute('position');
+  c.forEach((p, i) => fp.setXYZ(i, p.x, p.y, p.z));
+  fp.setXYZ(4, c[0].x, c[0].y, c[0].z);
+  fp.needsUpdate = true;
+}
+
+// ================= XR内 診断パネル =================
+const hudCanvas = document.createElement('canvas');
+hudCanvas.width = 512; hudCanvas.height = 204;
+const hudCtx = hudCanvas.getContext('2d');
+const hudTex = new THREE.CanvasTexture(hudCanvas);
+const hud = new THREE.Mesh(new THREE.PlaneGeometry(0.52, 0.207),
+  new THREE.MeshBasicMaterial({ map: hudTex, transparent: true, depthTest: false }));
+hud.renderOrder = 20;
+hud.visible = false;
+scene.add(hud);
+let hudLastDraw = 0;
+function drawHud(now, ring){
+  if (now - hudLastDraw < 250) return;
+  hudLastDraw = now;
+  if (G.on){ drawGameHud(now); return; }
+  const g = hudCtx;
+  g.fillStyle = 'rgba(12,14,18,0.88)'; g.fillRect(0, 0, 512, 204);
+  g.strokeStyle = '#67e8f9'; g.lineWidth = 3; g.strokeRect(2, 2, 508, 200);
+  g.fillStyle = '#e8f6ff'; g.font = 'bold 25px sans-serif'; g.textAlign = 'left';
+  g.fillText('blend: ' + dbg.blend, 18, 38);
+  g.fillText('hands: ' + diag.hands + '  dist: ' + (diag.dist >= 0 ? (diag.dist * 100).toFixed(1) + 'cm' : '--'), 18, 74);
+  g.fillText('ring: ' + (ring ? 'YES (' + ringMode + ')' : 'NO'), 18, 110);
+  g.fillText('palm: ' + (dbg.palm || 'idle'), 18, 146);
+  g.fillStyle = ring ? '#8dffa8' : '#ffb3ab';
+  g.fillText('open: ' + dbg.open.toFixed(2), 18, 182);
+  hudTex.needsUpdate = true;
+}
+const _fwd = new THREE.Vector3(), _hudPos = new THREE.Vector3();
+function placeHud(){
+  camera.getWorldPosition(headPos);
+  camera.getWorldDirection(_fwd);
+  _hudPos.copy(headPos).addScaledVector(_fwd, 1.15);
+  _hudPos.y -= 0.34;
+  hud.position.copy(_hudPos);
+  hud.lookAt(headPos);
+}
+
+let portalOpen = 0; // 0..1
+function updatePortal(dt, targetOpen, center, radius, facePos){
+  if (portalSuppressed) targetOpen = 0;
+  const k = 1 - Math.exp(-dt * 7);
+  portalOpen += (targetOpen - portalOpen) * k;
+  if (portalOpen < 0.02 && targetOpen === 0){ portal.visible = false; portalOpen = 0; }
+  else if (center){
+    portal.visible = true;
+    portal.position.copy(center);
+    portal.lookAt(facePos);
+    const r = Math.max(0.02, radius * (0.25 + 0.75 * portalOpen));
+    portal.scale.setScalar(r);
+  }
+  dbg.open = Math.round(portalOpen * 100) / 100;
+}
+
+// ================= 輪の検出 (index.html の実証済みロジックを移植: 4関節方式) =================
+const ONE_IN = 0.030, ONE_OUT = 0.048, TWO_IN = 0.040, TWO_OUT = 0.058, TWO_MIN_D = 0.06, GRACE_MS = 300;
+let ringMode = null, lastRingSeen = 0;
+const sm = { center: new THREE.Vector3(), radius: 0.1, ready: false };
+const diag = { hands: 0, dist: -1 };
+
+const _v = {};
+for (const k of ['a', 'b', 'c', 'd', 'e', 'f']) _v[k] = new THREE.Vector3();
+
+function jointPos(frame, hand, name, refSpace, out){
+  const space = hand.get(name);
+  if (!space) return false;
+  const pose = frame.getJointPose(space, refSpace);
+  if (!pose) return false;
+  out.copy(pose.transform.position);
+  return true;
+}
+function readHand(frame, inputSource, refSpace){
+  if (!inputSource.hand) return false;
+  const h = inputSource.hand;
+  const ok = jointPos(frame, h, 'thumb-tip', refSpace, _v.a) &&
+             jointPos(frame, h, 'index-finger-tip', refSpace, _v.b) &&
+             jointPos(frame, h, 'index-finger-phalanx-proximal', refSpace, _v.c) &&
+             jointPos(frame, h, 'thumb-phalanx-proximal', refSpace, _v.d);
+  if (!ok) return false;
+  return { thumbTip: _v.a.clone(), indexTip: _v.b.clone(), indexBase: _v.c.clone(), thumbBase: _v.d.clone() };
+}
+function fitCircle(pts){
+  const c = new THREE.Vector3();
+  pts.forEach(p => c.add(p)); c.multiplyScalar(1 / pts.length);
+  let r = 0; pts.forEach(p => { r += p.distanceTo(c); }); r /= pts.length;
+  return { center: c, radius: r };
+}
+function readHandTips(frame, inputSource, refSpace){
+  if (!inputSource.hand) return null;
+  const h = inputSource.hand;
+  if (!jointPos(frame, h, 'thumb-tip', refSpace, _v.a)) return null;
+  if (!jointPos(frame, h, 'index-finger-tip', refSpace, _v.b)) return null;
+  return { thumbTip: _v.a.clone(), indexTip: _v.b.clone() };
+}
+function detectRing(frame, session, refSpace, now){
+  let L = null, R = null, TL = null, TR = null;
+  diag.hands = 0; diag.dist = -1;
+  for (const src of session.inputSources){
+    if (!src.hand) continue;
+    diag.hands++;
+    const tips = readHandTips(frame, src, refSpace);
+    if (tips){ if (src.handedness === 'left') TL = tips; else if (src.handedness === 'right') TR = tips; }
+    const s = readHand(frame, src, refSpace);
+    if (!s) continue;
+    const d = s.thumbTip.distanceTo(s.indexTip);
+    if (diag.dist < 0 || d < diag.dist) diag.dist = d;
+    if (src.handedness === 'left') L = s; else if (src.handedness === 'right') R = s;
+  }
+  const loose = ringMode !== null;
+  const twoLim = loose ? TWO_OUT : TWO_IN;
+  const oneLim = loose ? ONE_OUT : ONE_IN;
+  let res = null;
+  if (L && R){
+    if (L.thumbTip.distanceTo(R.thumbTip) <= twoLim &&
+        L.indexTip.distanceTo(R.indexTip) <= twoLim){
+      const fc = fitCircle([R.thumbTip, L.thumbTip, R.indexTip, L.indexTip,
+                            R.indexBase, L.indexBase, R.thumbBase, L.thumbBase]);
+      const gap = _v.e.copy(L.thumbTip).add(R.thumbTip).multiplyScalar(0.5)
+        .distanceTo(_v.f.copy(L.indexTip).add(R.indexTip).multiplyScalar(0.5));
+      if (gap >= (loose ? 0.05 : TWO_MIN_D)) res = { mode: 'two', ...fc };
+    }
+  }
+  if (!res){
+    for (const H of [R, L]){
+      if (!H) continue;
+      if (H.thumbTip.distanceTo(H.indexTip) <= oneLim){
+        res = { mode: 'one', ...fitCircle([H.thumbTip, H.indexTip, H.indexBase, H.thumbBase]) };
+        break;
+      }
+    }
+  }
+  // 両手の維持フォールバック: 一度できたら、指先だけ読めていて
+  // どちらかのペアが近ければ維持する (遮蔽で付け根が欠けても落とさない)
+  if (!res && ringMode === 'two' && TL && TR){
+    const dTT = TL.thumbTip.distanceTo(TR.thumbTip);
+    const dII = TL.indexTip.distanceTo(TR.indexTip);
+    if (Math.min(dTT, dII) <= 0.075)
+      res = { mode: 'two', ...fitCircle([TL.thumbTip, TL.indexTip, TR.thumbTip, TR.indexTip]) };
+  }
+  if (res){
+    ringMode = res.mode; lastRingSeen = now;
+    if (!sm.ready){ sm.center.copy(res.center); sm.radius = res.radius; sm.ready = true; }
+    else {
+      const k = 1 - Math.exp(-0.016 * 14);
+      sm.center.lerp(res.center, k); sm.radius += (res.radius - sm.radius) * k;
+    }
+    return { center: sm.center, radius: sm.radius };
+  }
+  const grace = ringMode === 'two' ? 900 : GRACE_MS;
+  if (ringMode && now - lastRingSeen < grace && sm.ready)
+    return { center: sm.center, radius: sm.radius };
+  ringMode = null; sm.ready = false;
+  return null;
+}
+
+// ================= 凛 (歩くキャラ) =================
+let rin = null, rinMixer = null, rinAction = null;
+const rinState = { target: new THREE.Vector3(1.2, 0, 0.6), heading: 0, blend: 0, pauseUntil: 0 };
+function pickTarget(){
+  for (let i = 0; i < 8; i++){
+    const x = THREE.MathUtils.randFloatSpread(5.0);
+    const z = THREE.MathUtils.randFloat(-2.6, 2.0);
+    if (x > 2.1 && z > -0.8 && z < 2.0) continue;               // ソファ回避 (右壁)
+    if (x > -0.8 && x < 0.8 && z > -1.7 && z < -0.9) continue;  // テーブル回避
+    rinState.target.set(x, 0, z);
+    return;
+  }
+  rinState.target.set(1.8, 0, 1.2);
+}
+const SHOW_RIN = false; // 2026-11-02 ユーザー指示: 凛は部屋に出さない
+if (SHOW_RIN) new GLTFLoader().load('meshy_walk.glb', gltf => {
+  rin = gltf.scene;
+  rin.position.set(-1.4, 0, 0.8);
+  rin.rotation.y = 2.4;
+  rinState.heading = 2.4;
+  scene.add(rin);
+  rinMixer = new THREE.AnimationMixer(rin);
+  if (gltf.animations.length){
+    rinAction = rinMixer.clipAction(gltf.animations[0]);
+    rinAction.play();
+    rinAction.timeScale = 0;
+  }
+  pickTarget();
+  dbg.rin = true;
+  if (previewOn) setStatus('PCプレビュー中: 凛が部屋に来ました');
+}, undefined, () => { dbg.rin = 'load-error'; });
+
+const _rd = new THREE.Vector3();
+function updateRin(dt, now){
+  if (!rin) return;
+  const S = rinState;
+  _rd.copy(S.target).sub(rin.position); _rd.y = 0;
+  const dist = _rd.length();
+  let wantBlend = 0, wantHeading = S.heading;
+  if (now < S.pauseUntil){
+    if (portalOpen > 0.5 && portal.visible){
+      _rd.copy(portal.position).sub(rin.position); _rd.y = 0;
+      if (_rd.lengthSq() > 0.04) wantHeading = Math.atan2(_rd.x, _rd.z);
+    }
+  } else if (dist < 0.18){
+    if (Math.random() < 0.45) S.pauseUntil = now + 1500 + Math.random() * 1800;
+    pickTarget();
+  } else {
+    wantHeading = Math.atan2(_rd.x, _rd.z);
+    let dh0 = wantHeading - S.heading;
+    while (dh0 > Math.PI) dh0 -= Math.PI * 2;
+    while (dh0 < -Math.PI) dh0 += Math.PI * 2;
+    if (Math.abs(dh0) < 0.6) wantBlend = 1;
+  }
+  let dh = wantHeading - S.heading;
+  while (dh > Math.PI) dh -= Math.PI * 2;
+  while (dh < -Math.PI) dh += Math.PI * 2;
+  const maxTurn = 2.6 * dt;
+  S.heading += THREE.MathUtils.clamp(dh, -maxTurn, maxTurn);
+  rin.rotation.y = S.heading;
+  S.blend += (wantBlend - S.blend) * Math.min(1, dt * 5);
+  if (rinAction) rinAction.timeScale = S.blend;
+  if (S.blend > 0.05){
+    rin.position.x += Math.sin(S.heading) * 0.55 * S.blend * dt;
+    rin.position.z += Math.cos(S.heading) * 0.55 * S.blend * dt;
+  }
+  if (rinMixer) rinMixer.update(dt);
+}
+
+// ================= ゲーム (裏世界ハント) =================
+const eyeMat = new THREE.MeshBasicMaterial({ color: 0xff2a2a, transparent: true, opacity: 0 });
+const monsters = [];
+// スケルトンモデルの共有状態 (ロードは下で非同期)
+let monsterProto = null, monsterWalk = null, monsterDeath = null;
+let monsterScaleF = 1, monsterEyeY = 1.5;
+function makeMonster(){
+  const g = new THREE.Group();
+  let mixer = null, walkAction = null;
+  if (monsterProto){
+    // Quaternius スケルトン (CC0) を複製
+    const model = skeletonClone(monsterProto);
+    model.traverse(o => {
+      if (o.isMesh){
+        const src = o.material;
+        o.material = udClip(new THREE.MeshStandardMaterial({
+          color: 0xd6dae0, map: (src && src.map) || null, roughness: .95,
+          emissive: 0x232830, emissiveIntensity: 1 }));
+        o.frustumCulled = false;
+        o.renderOrder = 13;
+      }
+    });
+    model.scale.setScalar(monsterScaleF);
+    g.add(model);
+    mixer = new THREE.AnimationMixer(model);
+    if (monsterWalk){ walkAction = mixer.clipAction(monsterWalk); walkAction.play(); }
+    const eL = new THREE.Mesh(new THREE.SphereGeometry(0.045, 10, 8), eyeMat);
+    eL.position.set(-0.11, monsterEyeY, 0.16); eL.renderOrder = 16; g.add(eL);
+    const eR = eL.clone(); eR.position.x = 0.11; g.add(eR);
+  } else {
+    const bodyMat = udClip(new THREE.MeshStandardMaterial({ color: 0x0a0c10, roughness: 1 }));
+    const body = new THREE.Mesh(new THREE.SphereGeometry(0.34, 20, 16), bodyMat);
+    body.scale.set(1, 1.3, 0.9); body.position.y = 0.95; body.renderOrder = 13; g.add(body);
+    const head = new THREE.Mesh(new THREE.SphereGeometry(0.21, 18, 14), bodyMat);
+    head.position.set(0, 1.52, 0.04); head.renderOrder = 13; g.add(head);
+    const armGeo = new THREE.BoxGeometry(0.07, 0.9, 0.07);
+    const aL = new THREE.Mesh(armGeo, bodyMat); aL.position.set(-0.43, 0.92, 0); aL.rotation.z = 0.28; aL.renderOrder = 13; g.add(aL);
+    const aR = new THREE.Mesh(armGeo, bodyMat); aR.position.set(0.43, 0.92, 0); aR.rotation.z = -0.28; aR.renderOrder = 13; g.add(aR);
+    const eL = new THREE.Mesh(new THREE.SphereGeometry(0.034, 10, 8), eyeMat);
+    eL.position.set(-0.082, 1.55, 0.20); eL.renderOrder = 16; g.add(eL);
+    const eR = eL.clone(); eR.position.x = 0.082; g.add(eR);
+  }
+  g.visible = false;
+  scene.add(g);
+  return { g, hp: 100, active: false, dying: 0, speed: 0.15, bobPh: Math.random() * 6.28, mixer, walkAction };
+}
+for (let i = 0; i < 6; i++) monsters.push(makeMonster());
+
+// 無料スケルトンモデル (Quaternius / Poly Pizza, CC0) — 読めたら差し替え
+new GLTFLoader().load('monster.glb', gltf => {
+  monsterProto = gltf.scene;
+  // スキン付きモデルはジオメトリのbboxが信用できないので骨の最高点から背丈を出す
+  monsterProto.updateMatrixWorld(true);
+  let maxJointY = 0;
+  const _v = new THREE.Vector3();
+  monsterProto.traverse(o => {
+    if (o.isBone){ _v.setFromMatrixPosition(o.matrixWorld); if (_v.y > maxJointY) maxJointY = _v.y; }
+  });
+  const h = Math.max(0.5, maxJointY * 1.12);
+  monsterScaleF = THREE.MathUtils.clamp(1.8 / h, 0.2, 5);
+  monsterEyeY = maxJointY * 0.88 * monsterScaleF;
+  dbg.mh = 'h=' + h.toFixed(2) + ' s=' + monsterScaleF.toFixed(2);
+  monsterWalk = gltf.animations.find(c => /\|Walk/.test(c.name)) || gltf.animations.find(c => /walk/i.test(c.name)) || null;
+  monsterDeath = gltf.animations.find(c => /death/i.test(c.name)) || null;
+  dbg.monster = 'skeleton ok';
+  // 待機中のプールをスケルトン版に作り替え
+  for (let i = 0; i < monsters.length; i++){
+    if (!monsters[i].active){ scene.remove(monsters[i].g); monsters[i] = makeMonster(); }
+  }
+}, undefined, () => { dbg.monster = 'skeleton load-error'; });
+
+// 殺される瞬間の「顔」+ 血しぶき
+const faceG = new THREE.Group();
+{
+  const fm = new THREE.MeshStandardMaterial({ color: 0x07080b, roughness: 1 });
+  const fh = new THREE.Mesh(new THREE.SphereGeometry(0.30, 22, 18), fm);
+  fh.scale.set(1, 1.25, 0.95); faceG.add(fh);
+  const fe = new THREE.MeshBasicMaterial({ color: 0xff2020 });
+  const e1 = new THREE.Mesh(new THREE.SphereGeometry(0.048, 10, 8), fe);
+  e1.position.set(-0.11, 0.04, 0.26); faceG.add(e1);
+  const e2 = e1.clone(); e2.position.x = 0.11; faceG.add(e2);
+  const mouth = new THREE.Mesh(new THREE.BoxGeometry(0.24, 0.05, 0.02),
+    new THREE.MeshBasicMaterial({ color: 0xe8e4da }));
+  mouth.position.set(0, -0.16, 0.27); faceG.add(mouth);
+  const t1 = new THREE.Mesh(new THREE.BoxGeometry(0.05, 0.07, 0.02),
+    new THREE.MeshBasicMaterial({ color: 0xe8e4da }));
+  t1.position.set(-0.07, -0.21, 0.27); faceG.add(t1);
+  const t2 = t1.clone(); t2.position.x = 0.07; faceG.add(t2);
+  faceG.visible = false;
+  scene.add(faceG);
+}
+function splatTexture(){
+  const cv = document.createElement('canvas'); cv.width = 256; cv.height = 160;
+  const g = cv.getContext('2d');
+  for (let i = 0; i < 52; i++){
+    const x = 20 + Math.random() * 216, y = 14 + Math.random() * 110;
+    const r = 2 + Math.random() * (i < 8 ? 17 : 8);
+    g.fillStyle = `rgba(${120 + Math.random() * 60 | 0},8,14,${0.35 + Math.random() * 0.5})`;
+    g.beginPath(); g.arc(x, y, r, 0, 7); g.fill();
+    if (Math.random() < 0.4) g.fillRect(x - 1, y, 2.5, 8 + Math.random() * 26);
+  }
+  return new THREE.CanvasTexture(cv);
+}
+const bloodPlane = new THREE.Mesh(new THREE.PlaneGeometry(0.85, 0.53),
+  new THREE.MeshBasicMaterial({ map: splatTexture(), transparent: true, opacity: 0, depthTest: false }));
+bloodPlane.renderOrder = 40; bloodPlane.visible = false; scene.add(bloodPlane);
+const tintPlane = new THREE.Mesh(new THREE.PlaneGeometry(1.5, 0.95),
+  new THREE.MeshBasicMaterial({ color: 0x8a0f14, transparent: true, opacity: 0, depthTest: false }));
+tintPlane.renderOrder = 39; tintPlane.visible = false; scene.add(tintPlane);
+const sensorTint = new THREE.Mesh(new THREE.PlaneGeometry(1.5, 0.95),
+  new THREE.MeshBasicMaterial({ color: 0x14606e, transparent: true, opacity: 0, depthTest: false }));
+sensorTint.renderOrder = 38; sensorTint.visible = false; scene.add(sensorTint);
+
+const G = { on: false, state: 'play', hp: 3, score: 0, wave: 1, banished: 0,
+            gauge: 100, lockout: false, spawnT: 0, killT: 0, invulnUntil: 0, sensorOn: false };
+let sensorMonster = null;
+function startGame(){
+  G.on = true; G.state = 'play'; G.hp = 3; G.score = 0; G.wave = 1; G.banished = 0;
+  G.gauge = 100; G.lockout = false; G.spawnT = 0; G.invulnUntil = 0;
+  monsters.forEach(m => { m.active = false; m.g.visible = false; });
+  faceG.visible = false; bloodPlane.visible = false; tintPlane.visible = false;
+  $('btnGame').textContent = 'ゲーム終了';
+  setStatus('ゲーム中: 親指立て=センサー / ポータルを重ねて退治');
+}
+function stopGame(){
+  G.on = false;
+  monsters.forEach(m => { m.active = false; m.g.visible = false; });
+  faceG.visible = false; bloodPlane.visible = false; tintPlane.visible = false;
+  eyeMat.opacity = 0;
+  U.uPortalActive.value = 0;
+  $('btnGame').textContent = 'ゲーム開始';
+}
+$('btnGame').addEventListener('click', () => G.on ? stopGame() : startGame());
+
+function readThumbUp(frame, src, refSpace){
+  if (!src.hand) return false;
+  const h = src.hand;
+  const P = (name, out) => jointPos(frame, h, name, refSpace, out);
+  const a = new THREE.Vector3(), b = new THREE.Vector3(), c = new THREE.Vector3(),
+        d = new THREE.Vector3(), e = new THREE.Vector3(), f = new THREE.Vector3(), i2 = new THREE.Vector3();
+  if (!P('thumb-tip', a) || !P('middle-finger-metacarpal', b) ||
+      !P('index-finger-tip', c) || !P('index-finger-metacarpal', d) ||
+      !P('middle-finger-tip', e) || !P('pinky-finger-tip', f) || !P('pinky-finger-metacarpal', i2))
+    return false;
+  const thumbOut = a.distanceTo(b) > 0.085;
+  const curled = c.distanceTo(d) < 0.058 && e.distanceTo(b) < 0.058 && f.distanceTo(i2) < 0.058;
+  return thumbOut && curled;
+}
+
+const _gv = new THREE.Vector3(), _gv2 = new THREE.Vector3(), _gv3 = new THREE.Vector3(), _gf = new THREE.Vector3();
+// ?test=1: スケルトンを通常素材のまま2体置いて向きと大きさを確認する
+const TEST_MODE = new URLSearchParams(location.search).has('test');
+if (TEST_MODE){
+  const tiv = setInterval(() => {
+    if (!monsterProto) return;
+    clearInterval(tiv);
+    for (const [x, ry] of [[-0.85, 0], [0.85, Math.PI]]){
+      const model = skeletonClone(monsterProto);
+      model.scale.setScalar(monsterScaleF);
+      const tg = new THREE.Group(); tg.add(model);
+      tg.position.set(x, 0, 1.1); tg.rotation.y = ry;
+      scene.add(tg);
+    }
+    // 中央にはゲーム本番と同じクリップ素材のスケルトンも置く
+    const tm = makeMonster();
+    tm.g.visible = true; tm.g.position.set(0, 0, 0.1); tm.g.rotation.y = 0;
+    dbg.test = 'placed';
+  }, 300);
+  // テスト中はゲーム外でも裏世界ユニフォームをポータルに追随させる
+  setInterval(() => {
+    if (portal.visible && portalOpen > 0.05){
+      U.uPortalActive.value = 1; U.uPortalMode.value = 1;
+      U.uPortalCenter.value.copy(portal.position);
+      _gv.set(1, 0, 0).applyQuaternion(portal.quaternion); U.uPortalRight.value.copy(_gv);
+      _gv.set(0, 1, 0).applyQuaternion(portal.quaternion); U.uPortalUp.value.copy(_gv);
+      U.uPortalRadX.value = portal.scale.x; U.uPortalRadY.value = portal.scale.y;
+    } else U.uPortalActive.value = 0;
+  }, 50);
+}
+const dbgDiv = document.createElement('div');
+dbgDiv.style.cssText = 'position:fixed;left:8px;bottom:44px;z-index:99;color:#0f0;font:12px monospace;background:rgba(0,0,0,.55);padding:4px 8px';
+document.body.appendChild(dbgDiv);
+setInterval(() => {
+  dbgDiv.textContent = 'monster=' + (dbg.monster || '...') + ' ' + (dbg.mh || '') +
+    ' mixers=' + monsters.filter(m => m.mixer).length + ' test=' + (dbg.test || '');
+}, 500);
+
+function spawnMonster(now){
+  let m = monsters.find(x => !x.active);
+  if (!m) return;
+  // ロード完了後に残っていた旧型はここでスケルトン版へ
+  if (monsterProto && !m.mixer){
+    const idx = monsters.indexOf(m);
+    scene.remove(m.g);
+    m = monsters[idx] = makeMonster();
+  }
+  if (m.mixer && m.walkAction && !m.walkAction.isRunning()){ m.walkAction.reset(); m.walkAction.play(); }
+  for (let i = 0; i < 10; i++){
+    const x = THREE.MathUtils.randFloatSpread(5.6);
+    const z = THREE.MathUtils.randFloat(-2.7, 3.0);
+    _gv.set(x, 0, z);
+    if (_gv.distanceTo(headPos) < 2.8) continue;
+    m.g.position.set(x, 0, z);
+    break;
+  }
+  m.hp = 100; m.dying = 0; m.active = true; m.g.visible = true; m.g.scale.setScalar(1);
+  m.speed = 0.13 + G.wave * 0.016 + Math.random() * 0.05;
+}
+function ndcTest(px, py, cx, cy, rx, ry, mode){
+  const dx = (px - cx) / Math.max(rx, 1e-4), dy = (py - cy) / Math.max(ry, 1e-4);
+  return mode < 1.5 ? (dx * dx + dy * dy <= 1.15) : (Math.abs(dx) <= 1.05 && Math.abs(dy) <= 1.05);
+}
+function updateGame(dt, now, frame, refSpace){
+  camera.getWorldPosition(headPos);
+  // センサー
+  G.sensorOn = false;
+  if (frame){
+    for (const src of frame.session.inputSources)
+      if (readThumbUp(frame, src, refSpace)) { G.sensorOn = true; break; }
+  } else if (previewOn) G.sensorOn = true;
+
+  // ポータル → 裏世界ユニフォーム
+  let act = 0, mode = 1, drain = 0;
+  let ac = null, arx = 0, ary = 0;
+  if (portal.visible && portalOpen > 0.05){
+    act = 1; mode = 1;
+    U.uPortalCenter.value.copy(portal.position);
+    _gv.set(1, 0, 0).applyQuaternion(portal.quaternion); U.uPortalRight.value.copy(_gv);
+    _gv.set(0, 1, 0).applyQuaternion(portal.quaternion); U.uPortalUp.value.copy(_gv);
+    U.uPortalRadX.value = portal.scale.x; U.uPortalRadY.value = portal.scale.y;
+    ac = portal.position; arx = portal.scale.x; ary = portal.scale.y;
+    drain = (3.2 + portal.scale.x * 20) * dt;
+  } else if (winGroup.visible && winOpen > 0.05){
+    act = 1; mode = 2;
+    U.uPortalCenter.value.copy(winC); U.uPortalRight.value.copy(winR); U.uPortalUp.value.copy(winU);
+    U.uPortalRadX.value = winHW; U.uPortalRadY.value = winH;
+    ac = winC; arx = winHW; ary = winH;
+    drain = (5 + (2 * winHW * 2 * winH) * 55) * dt;
+  }
+  U.uPortalActive.value = act; U.uPortalMode.value = mode;
+  disc.visible = false; winPunch.visible = false;
+
+  // ゲージ
+  if (act) G.gauge = Math.max(0, G.gauge - drain);
+  else G.gauge = Math.min(100, G.gauge + 7 * dt);
+  if (G.gauge <= 0) G.lockout = true;
+  if (G.lockout && G.gauge >= 30) G.lockout = false;
+  portalSuppressed = G.lockout;
+
+  // スポーン
+  const activeCount = monsters.filter(m => m.active).length;
+  const spawnEvery = Math.max(2200, 4600 - G.wave * 350);
+  if (G.state === 'play' && now - G.spawnT > spawnEvery && activeCount < Math.min(6, 2 + G.wave)){
+    G.spawnT = now; spawnMonster(now);
+  }
+
+  // ポータルのNDC (攻撃判定用)
+  let pNdc = null, prx = 0, pry = 0;
+  if (act && ac){
+    _gv.copy(ac).project(camera); pNdc = { x: _gv.x, y: _gv.y };
+    _gv2.copy(ac).addScaledVector(U.uPortalRight.value, arx).project(camera);
+    _gv3.copy(ac).addScaledVector(U.uPortalUp.value, ary).project(camera);
+    prx = Math.abs(_gv2.x - pNdc.x); pry = Math.abs(_gv3.y - pNdc.y);
+  }
+
+  sensorMonster = null;
+  let nearestD = 1e9;
+  for (const m of monsters){
+    if (!m.active) continue;
+    if (m.mixer) m.mixer.update(Math.min(dt, 0.05));
+    if (m.dying > 0){
+      m.dying += dt;
+      const dur = m.mixer ? 0.9 : 0.35;
+      m.g.scale.setScalar(Math.max(0.01, 1 - m.dying / dur));
+      if (m.dying >= dur){
+        m.active = false; m.g.visible = false; m.dying = 0;
+        G.score += 100; G.banished++;
+        G.wave = 1 + Math.floor(G.banished / 5);
+        G.gauge = Math.min(100, G.gauge + 12);
+      }
+      continue;
+    }
+    // 接近
+    _gv.copy(headPos).sub(m.g.position); _gv.y = 0;
+    const distH = _gv.length();
+    if (distH > 0.001){
+      _gv.normalize();
+      m.g.position.addScaledVector(_gv, m.speed * dt);
+      m.g.rotation.y = Math.atan2(_gv.x, _gv.z);
+    }
+    m.g.position.y = Math.sin(now * 0.003 + m.bobPh) * (m.mixer ? 0.012 : 0.045);
+    if (distH < nearestD){ nearestD = distH; sensorMonster = m; }
+    // ポータル攻撃
+    if (pNdc && G.state === 'play'){
+      _gv.copy(m.g.position); _gv.y += 1.05; _gv.project(camera);
+      if (_gv.z < 1 && ndcTest(_gv.x, _gv.y, pNdc.x, pNdc.y, Math.max(prx, 0.02), Math.max(pry, 0.02), mode)){
+        m.hp -= 150 * dt;
+        if (m.hp <= 0){
+          m.dying = 0.0001;
+          if (m.mixer && monsterDeath){
+            if (m.walkAction) m.walkAction.stop();
+            const da = m.mixer.clipAction(monsterDeath);
+            da.reset(); da.setLoop(THREE.LoopOnce, 1); da.play();
+          }
+        }
+      }
+    }
+    // プレイヤーを殺す
+    if (G.state === 'play' && distH < 0.8 && now > G.invulnUntil){
+      G.state = 'killcam'; G.killT = now; G.invulnUntil = now + 2600;
+      m.active = false; m.g.visible = false;
+      G.hp--;
+    }
+  }
+  eyeMat.opacity = G.sensorOn ? (0.65 + 0.35 * Math.sin(now * 0.012)) : 0.0;
+  // センサーONの視界フィードバック (青い縁取り)
+  if (G.sensorOn && G.state === 'play'){
+    camera.getWorldDirection(_gf);
+    _gv.copy(headPos).addScaledVector(_gf, 0.30);
+    sensorTint.position.copy(_gv); sensorTint.lookAt(headPos);
+    sensorTint.material.opacity = 0.13;
+    sensorTint.visible = true;
+  } else sensorTint.visible = false;
+
+  // 殺される演出
+  if (G.state === 'killcam'){
+    const el = now - G.killT;
+    camera.getWorldDirection(_gf);
+    _gv.copy(headPos).addScaledVector(_gf, 0.55); _gv.y = headPos.y - 0.04;
+    faceG.position.copy(_gv);
+    faceG.lookAt(headPos);
+    faceG.visible = el < 1150;
+    const env = el < 130 ? el / 130 : (el > 820 ? Math.max(0, 1 - (el - 820) / 330) : 1);
+    bloodPlane.visible = tintPlane.visible = el < 1150;
+    if (el < 1150){
+      _gv.copy(headPos).addScaledVector(_gf, 0.32);
+      bloodPlane.position.copy(_gv); bloodPlane.lookAt(headPos);
+      bloodPlane.material.opacity = 0.95 * env;
+      _gv.copy(headPos).addScaledVector(_gf, 0.30);
+      tintPlane.position.copy(_gv); tintPlane.lookAt(headPos);
+      tintPlane.material.opacity = 0.30 * env;
+    }
+    if (el >= 1200){
+      faceG.visible = false; bloodPlane.visible = false; tintPlane.visible = false;
+      if (G.hp <= 0){ G.state = 'over'; G.overT = now; }
+      else G.state = 'play';
+    }
+  } else if (G.state === 'over'){
+    monsters.forEach(m => { m.active = false; m.g.visible = false; });
+    if (now - (G.overT || now) > 6000) stopGame();
+  }
+  if (ashPoints) ashPoints.rotation.y += dt * 0.014;
+}
+function drawGameHud(now){
+  const g = hudCtx;
+  g.fillStyle = 'rgba(10,8,12,0.9)'; g.fillRect(0, 0, 512, 204);
+  g.strokeStyle = '#e04536'; g.lineWidth = 3; g.strokeRect(2, 2, 508, 200);
+  g.textAlign = 'left'; g.font = 'bold 26px sans-serif';
+  g.fillStyle = '#ffb3ab';
+  g.fillText('HP ' + '♥'.repeat(Math.max(0, G.hp)) + '♡'.repeat(Math.max(0, 3 - G.hp)) +
+             '  SCORE ' + G.score + '  W' + G.wave, 18, 40);
+  // ゲージ
+  g.fillStyle = 'rgba(255,255,255,0.18)'; g.fillRect(18, 56, 476, 20);
+  g.fillStyle = G.lockout ? '#e04536' : (G.gauge < 30 ? '#f2b134' : '#57d977');
+  g.fillRect(18, 56, 476 * G.gauge / 100, 20);
+  g.fillStyle = '#e8f6ff'; g.font = 'bold 23px sans-serif';
+  g.fillText(G.lockout ? 'ゲージ回復中…' : 'ゲージ ' + Math.round(G.gauge), 18, 106);
+  // センサー状態チップ (常時表示)
+  g.fillStyle = G.sensorOn ? '#0f7d63' : 'rgba(255,255,255,0.14)';
+  g.fillRect(368, 64, 126, 34);
+  g.fillStyle = G.sensorOn ? '#c8ffe9' : '#8fa3b3';
+  g.font = 'bold 21px sans-serif'; g.textAlign = 'center';
+  g.fillText(G.sensorOn ? 'SENSOR ON' : 'SENSOR', 431, 89);
+  g.textAlign = 'left';
+  if (G.state === 'over'){
+    g.fillStyle = '#ff5a4a'; g.font = 'bold 44px sans-serif'; g.textAlign = 'center';
+    g.fillText('GAME OVER', 256, 152);
+    g.font = 'bold 24px sans-serif'; g.fillStyle = '#e8f6ff';
+    g.fillText('SCORE ' + G.score, 256, 186);
+  } else if (G.state === 'killcam'){
+    g.fillStyle = '#ff5a4a'; g.font = 'bold 40px sans-serif'; g.textAlign = 'center';
+    g.fillText('!! 喰われた !!', 256, 160);
+  } else if (G.sensorOn && sensorMonster){
+    _gv.copy(sensorMonster.g.position).sub(headPos); _gv.y = 0;
+    camera.getWorldDirection(_gf); _gf.y = 0; _gf.normalize();
+    const cross = _gf.x * _gv.z - _gf.z * _gv.x;
+    const dot = _gf.x * _gv.x + _gf.z * _gv.z;
+    const ang = Math.atan2(cross, dot) * 180 / Math.PI;
+    const dirs = ['前', '右前', '右', '右後', '後ろ', '左後', '左', '左前'];
+    const idx = ((Math.round(-ang / 45) % 8) + 8) % 8;
+    g.fillStyle = '#ffd34d';
+    g.fillText('SENSOR: ' + dirs[idx] + ' ' + _gv.length().toFixed(1) + 'm', 18, 146);
+    g.fillStyle = '#e8f6ff'; g.font = 'bold 20px sans-serif';
+    g.fillText('ポータルを向けて退治!', 18, 182);
+  } else if (G.sensorOn){
+    g.fillStyle = '#7dfcd4'; g.font = 'bold 23px sans-serif';
+    g.fillText('SENSOR ON — 反応なし', 18, 146);
+    g.fillStyle = '#9fb4c8'; g.font = 'bold 20px sans-serif';
+    g.fillText('化け物はまだ遠い / いない', 18, 182);
+  } else {
+    g.fillStyle = '#9fb4c8'; g.font = 'bold 21px sans-serif';
+    g.fillText('センサー OFF — 親指を立てて探す', 18, 146);
+    g.fillText('近づかれると喰われる', 18, 182);
+  }
+  hudTex.needsUpdate = true;
+}
+
+// ================= XR セッション =================
+let xrSession = null;
+$('btnAR').addEventListener('click', async () => {
+  stopPreview();
+  if (!navigator.xr){ setStatus('このブラウザはWebXR非対応'); return; }
+  try {
+    xrSession = await navigator.xr.requestSession('immersive-ar', {
+      requiredFeatures: ['local-floor'],
+      optionalFeatures: ['hand-tracking'],
+    });
+  } catch (e) { setStatus('セッション開始に失敗: ' + e.message); return; }
+  dbg.blend = xrSession.environmentBlendMode || '?';
+  tryPlayVideo();
+  await renderer.xr.setSession(xrSession);
+  dbg.mode = 'xr';
+  document.querySelectorAll('#ui, #hint').forEach(el => el.style.display = 'none');
+  xrSession.addEventListener('end', () => {
+    xrSession = null; dbg.mode = 'idle'; location.reload();
+  });
+});
+
+// ================= PCプレビュー =================
+let previewOn = false;
+const mouse = { x: innerWidth / 2, y: innerHeight / 2, radius: 0.34, inside: true };
+addEventListener('pointermove', e => { mouse.x = e.clientX; mouse.y = e.clientY; });
+addEventListener('wheel', e => {
+  if (!previewOn) return;
+  mouse.radius = THREE.MathUtils.clamp(mouse.radius - Math.sign(e.deltaY) * 0.03, 0.15, 0.65);
+}, { passive: true });
+function startPreview(){
+  if (xrSession) return;
+  previewOn = true; dbg.mode = 'pc';
+  tryPlayVideo();
+  setStatus('PCプレビュー中: マウス位置に穴が開きます');
+  renderer.setAnimationLoop(onFrame);
+}
+function stopPreview(){
+  if (!previewOn) return;
+  previewOn = false;
+  renderer.setAnimationLoop(null);
+}
+$('btnPC').addEventListener('click', () => previewOn ? (stopPreview(), setStatus('停止しました')) : startPreview());
+
+// ================= メインループ =================
+let lastT = performance.now();
+const headPos = new THREE.Vector3();
+const ray = new THREE.Raycaster();
+const ndc = new THREE.Vector2();
+function onFrame(t, frame){
+  const dt = Math.min(0.05, (t - lastT) / 1000 || 0.016);
+  lastT = t;
+  if (frame && renderer.xr.isPresenting){
+    const refSpace = renderer.xr.getReferenceSpace();
+    const ring = detectRing(frame, frame.session, refSpace, t);
+    camera.getWorldPosition(headPos);
+    dbg.ringSeen = !!ring;
+    updatePortal(dt, ring ? 1 : 0, ring ? ring.center : sm.center, ring ? ring.radius : sm.radius, headPos);
+    updateWindow(dt, frame, refSpace, t);
+    hud.visible = true;
+    placeHud();
+    drawHud(t, ring);
+  } else if (previewOn) {
+    ndc.set((mouse.x / innerWidth) * 2 - 1, -(mouse.y / innerHeight) * 2 + 1);
+    ray.setFromCamera(ndc, camera);
+    const center = ray.ray.at(4.5, new THREE.Vector3()); // カメラから約3m先の面
+    updatePortal(dt, 1, center, mouse.radius, camera.position);
+  }
+  if (G.on){
+    updateGame(dt, t, (frame && renderer.xr.isPresenting) ? frame : null,
+               renderer.xr.isPresenting ? renderer.xr.getReferenceSpace() : null);
+  } else {
+    disc.visible = true; winPunch.visible = true;
+    if (!TEST_MODE && U.uPortalActive.value) U.uPortalActive.value = 0;
+    portalSuppressed = false;
+  }
+  updateRin(dt, t);
+  renderer.render(scene, camera);
+}
+renderer.setAnimationLoop(onFrame);
+
+// ================= 起動 =================
+(async () => {
+  let xrOk = false;
+  if (navigator.xr) {
+    try { xrOk = await navigator.xr.isSessionSupported('immersive-ar'); } catch (e) { /* noop */ }
+  }
+  $('btnAR').disabled = !xrOk;
+  setStatus(xrOk ? 'Questブラウザです。「Questで始める (AR)」をどうぞ'
+                 : 'この端末ではAR開始不可のため、PCプレビューで表示しています');
+  if (!xrOk) startPreview();
+})();
+addEventListener('resize', () => {
+  camera.aspect = innerWidth / innerHeight;
+  camera.updateProjectionMatrix();
+  renderer.setSize(innerWidth, innerHeight);
+});
+</script>
+</body>
+</html>

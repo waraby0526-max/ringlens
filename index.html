@@ -1,0 +1,744 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
+<title>RingLens — Quest 3 輪っか検索 (WebXR版)</title>
+<style>
+  html, body { margin:0; padding:0; height:100%; overflow:hidden; background:#14100c;
+    font-family:"Hiragino Kaku Gothic ProN","Noto Sans JP",sans-serif; color:#f3ead9; }
+  #demoCanvas { position:fixed; inset:0; width:100%; height:100%; display:block; touch-action:none; }
+  #xrCanvasWrap { position:fixed; inset:0; display:none; }
+  #ui { position:fixed; top:14px; left:14px; z-index:10; max-width:min(86vw,360px);
+    background:rgba(20,16,10,.68); border:1px solid rgba(243,234,217,.25); border-radius:12px;
+    padding:12px 14px; backdrop-filter:blur(4px); line-height:1.55; }
+  #ui h1 { font-size:16px; margin:0 0 4px; letter-spacing:.03em; }
+  #ui p { font-size:12.5px; margin:0 0 6px; opacity:.92; }
+  #status { font-size:12.5px; margin-top:6px; color:#ffe9b0; font-variant-numeric:tabular-nums; }
+  #apiRow { display:flex; gap:6px; margin-top:8px; }
+  #apiKey { flex:1; min-width:0; background:rgba(255,255,255,.09); color:#fff; border:1px solid rgba(255,255,255,.25);
+    border-radius:8px; padding:6px 8px; font-size:12px; }
+  .btns { display:flex; flex-wrap:wrap; gap:6px; margin-top:8px; }
+  button { background:#2e4a3f; color:#eafff3; border:1px solid rgba(255,255,255,.25); border-radius:9px;
+    padding:7px 10px; font-size:12.5px; cursor:pointer; }
+  button:disabled { opacity:.45; cursor:default; }
+  button.sub { background:rgba(255,255,255,.10); color:#f3ead9; }
+  #panel2d { position:fixed; top:14px; right:14px; z-index:10; width:min(42vw,320px); display:none;
+    background:rgba(0,0,0,.65); border:1px solid rgba(255,255,255,.22); border-radius:10px; padding:10px; }
+  #panel2d .row { display:flex; gap:10px; }
+  #preview { width:110px; height:110px; object-fit:cover; border-radius:6px; background:#222; flex:none; }
+  #resultText { font-size:12.5px; line-height:1.6; white-space:pre-wrap; word-break:break-word; }
+  #hint { position:fixed; left:50%; bottom:16px; transform:translateX(-50%); z-index:10; font-size:12px;
+    background:rgba(20,16,10,.6); padding:7px 12px; border-radius:9px; border:1px solid rgba(243,234,217,.18); }
+</style>
+<script type="importmap">
+{ "imports": {
+  "three": "https://unpkg.com/three@0.160.0/build/three.module.js",
+  "three/addons/": "https://unpkg.com/three@0.160.0/examples/jsm/"
+} }
+</script>
+</head>
+<body>
+<canvas id="demoCanvas"></canvas>
+<div id="xrCanvasWrap"></div>
+
+<div id="ui">
+  <h1>RingLens 🔍 輪っか検索</h1>
+  <p>手で作った輪を <b>0.6秒</b> キープ → 輪の内側を切り抜き → Geminiで認識して、輪の上のパネルに表示します。</p>
+  <div class="btns">
+    <button id="btnXR">Questで始める (AR)</button>
+    <button id="btnCam" class="sub">PCデモ: Webカメラ</button>
+    <button id="btnSample" class="sub">PCデモ: サンプル画像</button>
+  </div>
+  <div id="apiRow">
+    <input id="apiKey" type="password" placeholder="Gemini APIキー (任意・空なら切り抜き確認のみ)" autocomplete="off">
+  </div>
+  <div id="camRow" style="display:none;margin-top:6px;">
+    <select id="camSelect" style="width:100%;padding:6px;border-radius:8px;background:rgba(255,255,255,.09);color:#fff;border:1px solid rgba(255,255,255,.25);font-size:12px;"></select>
+  </div>
+  <p style="font-size:11px;opacity:.7;margin-top:4px;">キーはこのページのメモリ内だけに保持し、Googleへ直接送ります。保存はしません。</p>
+  <div id="status">準備中…</div>
+</div>
+
+<div id="panel2d">
+  <div class="row">
+    <img id="preview" alt="切り抜き">
+    <div id="resultText">結果がここに出ます</div>
+  </div>
+</div>
+
+<div id="hint">PCデモ: マウスで輪を動かし、ホイールで大きさ変更。物に合わせて止まると0.6秒で撮影します</div>
+
+<script>
+'use strict';
+// ================= RingLens 共通設定 (Unity版 RingLensGemini.cs と同じ値) =================
+const CFG = {
+  oneHandCloseMeters: 0.025,
+  twoHandCloseMeters: 0.04,
+  twoHandMinDiameter: 0.06,
+  holdSeconds: 0.6,
+  minCropPixels: 224,
+  panelSeconds: 8,
+  aimDistance: 1.5,           // 視差補正の投影距離 (m)
+  model: 'gemini-3.5-flash-lite',
+  prompt: 'この画像の中央にある物が何かを特定し、名前と短い説明を日本語で3行以内で答えてください。商品なら種類も添えてください。'
+};
+const $ = id => document.getElementById(id);
+const statusEl = $('status');
+function setStatus(s){ statusEl.textContent = s; }
+window.__ringlens = { captures: 0, lastCropSize: 0, lastResult: '', mode: 'boot' };
+
+// ================= Gemini (Unity版と同じエンドポイント/形式) =================
+async function askGemini(jpegDataUrl){
+  const key = $('apiKey').value.trim();
+  if (!key) return null; // キー無し = 切り抜き確認のみ
+  const b64 = jpegDataUrl.split(',')[1];
+  const body = { contents: [{ parts: [
+    { inline_data: { mime_type: 'image/jpeg', data: b64 } },
+    { text: CFG.prompt }
+  ]}]};
+  const res = await fetch('https://generativelanguage.googleapis.com/v1beta/models/' + CFG.model + ':generateContent', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'x-goog-api-key': key },
+    body: JSON.stringify(body)
+  });
+  if (!res.ok){
+    const hint = res.status === 429 ? 'Rate limit に達しました。少し待ってください。'
+      : (res.status === 400 || res.status === 403) ? 'リクエストが拒否されました。APIキーとモデル名を確認してください。'
+      : '通信エラーです。';
+    throw new Error('Error ' + res.status + ': ' + hint);
+  }
+  const json = await res.json();
+  let text = '';
+  const parts = json && json.candidates && json.candidates[0] && json.candidates[0].content && json.candidates[0].content.parts;
+  if (parts) for (const p of parts) if (p.text) text += p.text;
+  return text.trim() || '回答が得られませんでした（画像がブロックされた可能性があります）。';
+}
+
+function showResultPanel(previewDataUrl, text){
+  $('preview').src = previewDataUrl;
+  $('resultText').textContent = text;
+  $('panel2d').style.display = 'block';
+  window.__ringlens.lastResult = text;
+}
+
+// 切り抜き: source(canvas/video) から中心(cx,cy)・半径rPx の正方形を切り出す。最小サイズは minCropPixels。
+function cropSquare(drawSource, srcW, srcH, cx, cy, rPx){
+  let size = Math.round(Math.max(rPx * 2, CFG.minCropPixels));
+  size = Math.min(size, srcW, srcH);
+  let x = Math.round(cx - size / 2), y = Math.round(cy - size / 2);
+  x = Math.max(0, Math.min(x, srcW - size));
+  y = Math.max(0, Math.min(y, srcH - size));
+  const c = document.createElement('canvas'); c.width = size; c.height = size;
+  const g = c.getContext('2d');
+  drawSource(g, x, y, size);
+  return c;
+}
+
+async function finishCapture(cropCanvas, sourceLabel){
+  window.__ringlens.captures++;
+  window.__ringlens.lastCropSize = cropCanvas.width;
+  const dataUrl = cropCanvas.toDataURL('image/jpeg', 0.85);
+  const key = $('apiKey').value.trim();
+  if (!key){
+    const t = '切り抜きOK（' + cropCanvas.width + '×' + cropCanvas.height + ' px / ' + sourceLabel + '）\nAPIキーが未入力のため、検索はしていません。';
+    showResultPanel(dataUrl, t);
+    setStatus(t.split('\n')[0]);
+    return;
+  }
+  showResultPanel(dataUrl, '検索中…');
+  setStatus('Geminiで検索中…');
+  try {
+    const ans = await askGemini(dataUrl);
+    showResultPanel(dataUrl, ans);
+    setStatus('検索完了');
+  } catch(e){
+    showResultPanel(dataUrl, String(e.message || e));
+    setStatus('検索エラー');
+  }
+}
+
+// ================= PCデモモード (サンプル画像 / Webカメラ) =================
+const demo = {
+  active: false, feedKind: 'sample', video: null,
+  feed: document.createElement('canvas'), // 1280x720 の「パススルー代わり」
+  ring: { x: 0, y: 0, r: 110 }, lastMoveAt: 0, lastX: -1, lastY: -1,
+  needRelease: false, busy: false, capturedAt: null, raf: 0
+};
+demo.feed.width = 1280; demo.feed.height = 720;
+
+function drawSampleFeed(){
+  const g = demo.feed.getContext('2d');
+  const W = 1280, H = 720;
+  const wall = g.createLinearGradient(0, 0, 0, H);
+  wall.addColorStop(0, '#cbb99b'); wall.addColorStop(0.55, '#b39d78'); wall.addColorStop(0.551, '#7d6248'); wall.addColorStop(1, '#6b5138');
+  g.fillStyle = wall; g.fillRect(0, 0, W, H);
+  g.fillStyle = 'rgba(255,255,255,0.10)'; g.fillRect(0, 392, W, 4);
+  // 中央: 赤いマグカップ
+  g.fillStyle = '#a33327'; roundRect(g, 565, 300, 150, 120, 14); g.fill();
+  g.strokeStyle = '#a33327'; g.lineWidth = 16;
+  g.beginPath(); g.arc(745, 360, 34, -1.2, 1.2); g.stroke();
+  g.fillStyle = '#5d2f1d'; roundRect(g, 578, 312, 124, 26, 10); g.fill(); // コーヒー表面
+  g.fillStyle = '#fff'; g.font = 'bold 30px sans-serif'; g.textAlign = 'center';
+  g.fillText('コーヒー', 640, 392);
+  // 左: 本
+  g.fillStyle = '#274b73'; roundRect(g, 130, 330, 210, 150, 6); g.fill();
+  g.fillStyle = '#e9e2cf'; roundRect(g, 142, 342, 186, 126, 4); g.fill();
+  g.fillStyle = '#333'; g.font = 'bold 34px sans-serif'; g.fillText('映画の本', 235, 415);
+  // 右: スマホ
+  g.fillStyle = '#15151a'; roundRect(g, 950, 300, 110, 210, 16); g.fill();
+  g.fillStyle = '#3d5a80'; roundRect(g, 960, 322, 90, 150, 6); g.fill();
+  g.fillStyle = '#ddd'; g.font = 'bold 22px sans-serif'; g.fillText('スマホ', 1005, 405);
+  // 右下: バナナ
+  g.strokeStyle = '#e8c832'; g.lineWidth = 26; g.lineCap = 'round';
+  g.beginPath(); g.arc(1010, 545, 90, 0.35, 2.4); g.stroke();
+  g.fillStyle = '#333'; g.font = 'bold 24px sans-serif'; g.fillText('バナナ', 1090, 640);
+  g.textAlign = 'left';
+}
+function roundRect(g, x, y, w, h, r){
+  g.beginPath();
+  g.moveTo(x + r, y);
+  g.arcTo(x + w, y, x + w, y + h, r); g.arcTo(x + w, y + h, x, y + h, r);
+  g.arcTo(x, y + h, x, y, r); g.arcTo(x, y, x + w, y, r); g.closePath();
+}
+
+function coverTransform(cw, ch, sw, sh){
+  const scale = Math.max(cw / sw, ch / sh);
+  return { scale, ox: (cw - sw * scale) / 2, oy: (ch - sh * scale) / 2 };
+}
+
+function stopCamTracks(){
+  if (demo.video && demo.video.srcObject){
+    demo.video.srcObject.getTracks().forEach(t => t.stop());
+    demo.video.srcObject = null;
+  }
+}
+
+async function openCam(deviceId){
+  if (!demo.video){ demo.video = document.createElement('video'); demo.video.autoplay = true; demo.video.playsInline = true; demo.video.muted = true; }
+  stopCamTracks();
+  const video = deviceId ? { deviceId: { exact: deviceId }, width: 1280, height: 720 } : { width: 1280, height: 720 };
+  const s = await navigator.mediaDevices.getUserMedia({ video, audio: false });
+  demo.video.srcObject = s;
+  setStatus('PCデモ（Webカメラ）: 輪を物に合わせて止めてください');
+  try {
+    const devs = await navigator.mediaDevices.enumerateDevices();
+    const cams = devs.filter(d => d.kind === 'videoinput');
+    const sel = $('camSelect');
+    sel.innerHTML = '';
+    cams.forEach((d, i) => {
+      const o = document.createElement('option');
+      o.value = d.deviceId;
+      o.textContent = d.label || ('カメラ ' + (i + 1));
+      sel.appendChild(o);
+    });
+    const track = s.getVideoTracks()[0];
+    const st = track && track.getSettings ? track.getSettings() : {};
+    if (st.deviceId) sel.value = st.deviceId;
+    $('camRow').style.display = cams.length ? 'block' : 'none';
+  } catch(e){ /* カメラ一覧が取れなくても映像は続ける */ }
+}
+
+function startDemo(kind){
+  stopXRIfAny();
+  demo.active = true; demo.feedKind = kind; demo.needRelease = false; demo.busy = false;
+  window.__ringlens.mode = 'demo-' + kind;
+  $('xrCanvasWrap').style.display = 'none';
+  $('demoCanvas').style.display = 'block';
+  const cv = $('demoCanvas');
+  cv.width = innerWidth; cv.height = innerHeight;
+  demo.ring.x = cv.width / 2; demo.ring.y = cv.height / 2; demo.ring.r = 110;
+  demo.lastMoveAt = performance.now();
+  if (kind === 'sample'){ stopCamTracks(); $('camRow').style.display = 'none'; drawSampleFeed(); setStatus('PCデモ（サンプル画像）: 輪を物に合わせて止めてください'); }
+  if (kind === 'cam'){
+    openCam().catch(e => { setStatus('カメラを開けませんでした: ' + e.message); drawSampleFeed(); demo.feedKind = 'sample'; $('camRow').style.display = 'none'; });
+  }
+  cancelAnimationFrame(demo.raf);
+  demoLoop();
+}
+
+function demoFrame(){
+  const cv = $('demoCanvas'); if (!cv.width) { cv.width = innerWidth; cv.height = innerHeight; }
+  const g = cv.getContext('2d');
+  const srcW = demo.feedKind === 'cam' && demo.video && demo.video.videoWidth ? demo.video.videoWidth : 1280;
+  const srcH = demo.feedKind === 'cam' && demo.video && demo.video.videoWidth ? demo.video.videoHeight : 720;
+  const t = coverTransform(cv.width, cv.height, srcW, srcH);
+  g.fillStyle = '#000'; g.fillRect(0, 0, cv.width, cv.height);
+  g.save(); g.translate(t.ox, t.oy); g.scale(t.scale, t.scale);
+  if (demo.feedKind === 'cam' && demo.video && demo.video.readyState >= 2) g.drawImage(demo.video, 0, 0);
+  else g.drawImage(demo.feed, 0, 0);
+  g.restore();
+  return { g, t, srcW, srcH };
+}
+
+function demoLoop(){
+  if (!demo.active) return;
+  const { g, t } = demoFrame();
+  const r = demo.ring, now = performance.now();
+  const stillMs = now - demo.lastMoveAt;
+  const holding = stillMs >= 60 && !demo.needRelease && !demo.busy;
+  const progress = demo.needRelease ? 0 : Math.min(1, stillMs / (CFG.holdSeconds * 1000));
+  // 輪
+  g.lineWidth = 4; g.strokeStyle = demo.needRelease ? 'rgba(140,140,140,.85)' : '#37e0c8';
+  g.beginPath(); g.arc(r.x, r.y, r.r, 0, Math.PI * 2); g.stroke();
+  if (holding){
+    g.lineWidth = 7; g.strokeStyle = '#ffd94d';
+    g.beginPath(); g.arc(r.x, r.y, r.r, -Math.PI / 2, -Math.PI / 2 + progress * Math.PI * 2); g.stroke();
+  }
+  g.fillStyle = 'rgba(0,0,0,.55)';
+  const label = demo.needRelease ? '撮影済み（輪を動かすと次を撮れます）' : holding ? 'キープ中… ' + progress.toFixed(2) : '止まると0.6秒で撮影';
+  g.font = '15px sans-serif';
+  const w = g.measureText(label).width + 16;
+  roundRect(g, r.x - w / 2, r.y - r.r - 38, w, 26, 8); g.fill();
+  g.fillStyle = '#fff'; g.textAlign = 'center'; g.fillText(label, r.x, r.y - r.r - 19); g.textAlign = 'left';
+  if (holding && progress >= 1){
+    demo.busy = true; demo.needRelease = true;
+    const fx = (r.x - t.ox) / t.scale, fy = (r.y - t.oy) / t.scale, fr = r.r / t.scale;
+    const srcW = demo.feedKind === 'cam' && demo.video && demo.video.videoWidth ? demo.video.videoWidth : 1280;
+    const srcH = demo.feedKind === 'cam' && demo.video && demo.video.videoWidth ? demo.video.videoHeight : 720;
+    const crop = cropSquare((gg, x, y, size) => {
+      if (demo.feedKind === 'cam' && demo.video && demo.video.readyState >= 2) gg.drawImage(demo.video, x, y, size, size, 0, 0, size, size);
+      else gg.drawImage(demo.feed, x, y, size, size, 0, 0, size, size);
+    }, srcW, srcH, fx, fy, fr);
+    finishCapture(crop, demo.feedKind === 'cam' ? 'Webカメラ' : 'サンプル画像')
+      .finally(() => { demo.busy = false; });
+  }
+  demo.raf = requestAnimationFrame(demoLoop);
+}
+
+const dcv = $('demoCanvas');
+dcv.addEventListener('pointermove', e => {
+  const dx = e.clientX - demo.ring.x, dy = e.clientY - demo.ring.y;
+  demo.ring.x = e.clientX; demo.ring.y = e.clientY;
+  demo.lastMoveAt = performance.now();
+  if (demo.needRelease && Math.hypot(dx, dy) > 2 && Math.hypot(e.clientX - (demo.capturedAt?.x ?? 1e9), e.clientY - (demo.capturedAt?.y ?? 1e9)) > 46){
+    demo.needRelease = false;
+  }
+  if (demo.needRelease && !demo.capturedAt) demo.capturedAt = { x: e.clientX, y: e.clientY };
+});
+dcv.addEventListener('pointerdown', e => { demo.ring.x = e.clientX; demo.ring.y = e.clientY; demo.lastMoveAt = performance.now(); });
+dcv.addEventListener('wheel', e => {
+  e.preventDefault();
+  demo.ring.r = Math.max(40, Math.min(280, demo.ring.r + (e.deltaY < 0 ? 10 : -10)));
+  demo.lastMoveAt = performance.now();
+  if (demo.needRelease) demo.needRelease = false;
+}, { passive: false });
+addEventListener('resize', () => { const cv = $('demoCanvas'); cv.width = innerWidth; cv.height = innerHeight; });
+
+// 撮影位置の記録 (needRelease解除の基準)
+const _origFinish = finishCapture;
+finishCapture = async function(cropCanvas, label){
+  demo.capturedAt = { x: demo.ring.x, y: demo.ring.y };
+  return _origFinish(cropCanvas, label);
+};
+
+$('btnCam').addEventListener('click', () => startDemo('cam'));
+$('btnSample').addEventListener('click', () => startDemo('sample'));
+$('camSelect').addEventListener('change', e => {
+  if (demo.feedKind === 'cam') openCam(e.target.value).catch(err => setStatus('カメラ切替に失敗: ' + err.message));
+});
+function stopXRIfAny(){ if (window.__ringlensXRStop) window.__ringlensXRStop(); }
+startDemo('sample');
+</script>
+
+<script type="module">
+import * as THREE from 'three';
+
+// ================= Quest (WebXR) モード =================
+// Unity版と同じ判定値・手順を WebXR Hand Input (25関節) で再現する。
+const X = {
+  // 輪の判定は「入る」と「外れる」で閾値を分ける (ヒステリシス)。指先が少し震えても輪が切れないように。
+  oneHandEnter: 0.030, oneHandExit: 0.048,
+  twoHandEnter: 0.040, twoHandExit: 0.058, twoHandMinDiameter: 0.06,
+  graceMs: 300, // 検出が一瞬途切れても、この時間内に戻ればキープ扱いを続ける
+  lostAt: 0, smoothC: null, smoothR: 0,
+  holdSeconds: 0.6, panelSeconds: 8, aimDistance: 1.5,
+  renderer: null, scene: null, camera: null, session: null, binding: null,
+  ring: null, panel: null, panelCanvas: null, panelTex: null,
+  tips: [], mode: 'none', timer: 0, needRelease: false, busy: false,
+  lastTime: 0, hideAt: 0, panelText: '', fbo: null, fboTex: null, quadProg: null
+};
+window.__ringlensXRStop = () => { if (X.session) { try { X.session.end(); } catch(e){} } };
+
+function fitCircle(pts){
+  const c = new THREE.Vector3();
+  for (const p of pts) c.add(p);
+  c.divideScalar(pts.length);
+  let r = 0;
+  for (const p of pts) r = Math.max(r, c.distanceTo(p));
+  return { center: c, radius: r };
+}
+
+function buildPanel(){
+  X.panelCanvas = document.createElement('canvas');
+  X.panelCanvas.width = 640; X.panelCanvas.height = 512;
+  X.panelTex = new THREE.CanvasTexture(X.panelCanvas);
+  const mat = new THREE.MeshBasicMaterial({ map: X.panelTex, transparent: true, depthWrite: false });
+  X.panel = new THREE.Mesh(new THREE.PlaneGeometry(0.32, 0.256), mat);
+  X.panel.visible = false;
+  X.scene.add(X.panel);
+  drawPanel('輪を作ってください', null);
+}
+
+function wrapLines(g, text, maxW){
+  const out = [];
+  for (const rawLine of String(text).split('\n')){
+    let line = '';
+    for (const ch of rawLine){
+      if (g.measureText(line + ch).width > maxW){ out.push(line); line = ch; }
+      else line += ch;
+    }
+    out.push(line);
+  }
+  return out;
+}
+
+function drawPanel(text, preview){
+  // 固定サイズ (640x512) の下端に内容を描き、余白は透明にする。
+  // テクスチャやジオメトリのサイズを変えないので XR 中でも表示が壊れない。
+  const cv = X.panelCanvas, g = cv.getContext('2d');
+  const W = 640, H = 512;
+  if (cv.width !== W || cv.height !== H){ cv.width = W; cv.height = H; }
+  g.clearRect(0, 0, W, H);
+  const x0 = preview ? 240 : 20, maxW = W - x0 - 16;
+  let fontPx = 27, lineH = 36;
+  g.font = fontPx + 'px sans-serif';
+  let lines = wrapLines(g, text, maxW);
+  let usedH = 14 + lines.length * lineH + 12;
+  if (preview) usedH = Math.max(usedH, 240);
+  if (usedH > H - 8){
+    fontPx = 22; lineH = 30; g.font = fontPx + 'px sans-serif';
+    lines = wrapLines(g, text, maxW);
+    usedH = 14 + lines.length * lineH + 12;
+    if (preview) usedH = Math.max(usedH, 240);
+    if (usedH > H - 8){
+      lines = lines.slice(0, Math.floor((H - 34) / lineH));
+      if (lines.length) lines[lines.length - 1] += '…';
+      usedH = 14 + lines.length * lineH + 12;
+      if (preview) usedH = Math.max(usedH, 240);
+    }
+  }
+  const topY = H - usedH;
+  g.fillStyle = 'rgba(0,0,0,0.65)'; g.fillRect(0, topY, W, usedH);
+  if (preview) g.drawImage(preview, 20, H - 220, 200, 200);
+  g.fillStyle = '#fff'; g.font = fontPx + 'px sans-serif'; g.textBaseline = 'top';
+  let y = topY + 14;
+  for (const ln of lines){ g.fillText(ln, x0, y); y += lineH; }
+  X.panelTex.needsUpdate = true;
+  X.panelText = text;
+}
+
+function initThree(){
+  if (X.renderer) return;
+  X.renderer = new THREE.WebGLRenderer({ antialias: true, alpha: true });
+  X.renderer.setPixelRatio(devicePixelRatio);
+  X.renderer.setSize(innerWidth, innerHeight);
+  X.renderer.xr.enabled = true;
+  X.renderer.xr.setReferenceSpaceType('local-floor');
+  $('xrCanvasWrap').appendChild(X.renderer.domElement);
+  X.scene = new THREE.Scene();
+  X.camera = new THREE.PerspectiveCamera(70, innerWidth / innerHeight, 0.01, 50);
+  const geo = new THREE.BufferGeometry();
+  geo.setAttribute('position', new THREE.BufferAttribute(new Float32Array(49 * 3), 3));
+  X.ring = new THREE.LineLoop(geo, new THREE.LineBasicMaterial({ color: 0x37e0c8, depthTest: false, transparent: true }));
+  X.ring.frustumCulled = false; X.ring.renderOrder = 999; X.ring.visible = false;
+  X.scene.add(X.ring);
+  for (let i = 0; i < 4; i++){
+    const s = new THREE.Mesh(new THREE.SphereGeometry(0.006, 10, 10),
+      new THREE.MeshBasicMaterial({ color: i % 2 ? 0xffd94d : 0xffffff, depthTest: false, transparent: true }));
+    s.frustumCulled = false; s.renderOrder = 999; s.visible = false;
+    X.tips.push(s); X.scene.add(s);
+  }
+  buildPanel();
+}
+
+async function startXR(){
+  if (!navigator.xr){ setStatus('このブラウザは WebXR に未対応です'); return; }
+  initThree();
+  const init = { optionalFeatures: ['local-floor', 'hand-tracking', 'camera-access'] };
+  let session = null, kind = 'immersive-ar';
+  try { session = await navigator.xr.requestSession('immersive-ar', init); }
+  catch(e){
+    try { session = await navigator.xr.requestSession('immersive-vr', init); kind = 'immersive-vr'; }
+    catch(e2){ setStatus('XRセッションを開始できませんでした: ' + e2.message); return; }
+  }
+  X.session = session; X.binding = null;
+  demo.active = false; cancelAnimationFrame(demo.raf);
+  if (demo.video && demo.video.srcObject){ demo.video.srcObject.getTracks().forEach(t => t.stop()); demo.video.srcObject = null; }
+  $('camRow').style.display = 'none';
+  $('demoCanvas').style.display = 'none';
+  $('xrCanvasWrap').style.display = 'block';
+  window.__ringlens.mode = 'xr-' + kind;
+  setStatus(kind === 'immersive-ar' ? 'AR開始: 手で輪を作ってください' : 'VR開始（パススルーなし）: 手で輪を作ってください');
+  session.addEventListener('end', () => {
+    X.session = null; X.ring.visible = false; X.panel.visible = false;
+    for (const t of X.tips) t.visible = false;
+    X.renderer.setAnimationLoop(null);
+    startDemo('sample');
+  });
+  await X.renderer.xr.setSession(session);
+  X.lastTime = performance.now();
+  X.renderer.setAnimationLoop(onXRFrame);
+}
+
+const _v = {};
+for (const k of ['a','b','c','d','e','f','g','h','head','right','up','cc']) _v[k] = new THREE.Vector3();
+
+function jointPos(frame, hand, name, refSpace, out){
+  const space = hand.get(name);
+  if (!space) return false;
+  const pose = frame.getJointPose(space, refSpace);
+  if (!pose) return false;
+  out.copy(pose.transform.position);
+  return true;
+}
+
+function readHand(frame, inputSource, refSpace, store){
+  if (!inputSource.hand) return false;
+  const h = inputSource.hand;
+  store = store || {};
+  const ok = jointPos(frame, h, 'thumb-tip', refSpace, _v.a) &&
+             jointPos(frame, h, 'index-finger-tip', refSpace, _v.b) &&
+             jointPos(frame, h, 'index-finger-phalanx-proximal', refSpace, _v.c) &&
+             jointPos(frame, h, 'thumb-phalanx-proximal', refSpace, _v.d);
+  if (!ok) return false;
+  store.thumbTip = _v.a.clone(); store.indexTip = _v.b.clone();
+  store.indexBase = _v.c.clone(); store.thumbBase = _v.d.clone();
+  return store;
+}
+
+function detectRing(frame, session, refSpace, loose){
+  let L = null, R = null;
+  for (const src of session.inputSources){
+    if (!src.hand) continue;
+    const s = readHand(frame, src, refSpace, null);
+    if (!s) continue;
+    if (src.handedness === 'left') L = s; else if (src.handedness === 'right') R = s;
+  }
+  const twoLim = loose ? X.twoHandExit : X.twoHandEnter;
+  const oneLim = loose ? X.oneHandExit : X.oneHandEnter;
+  // 両手の輪 (優先)
+  if (L && R){
+    if (L.thumbTip.distanceTo(R.thumbTip) <= twoLim &&
+        L.indexTip.distanceTo(R.indexTip) <= twoLim){
+      const fc = fitCircle([R.thumbTip, L.thumbTip, R.indexTip, L.indexTip,
+                            R.indexBase, L.indexBase, R.thumbBase, L.thumbBase]);
+      const gap = _v.e.copy(L.thumbTip).add(R.thumbTip).multiplyScalar(0.5)
+        .distanceTo(_v.f.copy(L.indexTip).add(R.indexTip).multiplyScalar(0.5));
+      if (gap >= (loose ? 0.05 : X.twoHandMinDiameter)) return { mode: 'two', ...fc, hands: [L, R] };
+    }
+  }
+  // 片手の輪
+  for (const H of [R, L]){
+    if (!H) continue;
+    if (H.thumbTip.distanceTo(H.indexTip) <= oneLim){
+      const fc = fitCircle([H.thumbTip, H.indexTip, H.indexBase, H.thumbBase]);
+      return { mode: 'one', ...fc, hands: [H] };
+    }
+  }
+  return null;
+}
+
+function onXRFrame(time, frame){
+  const renderer = X.renderer, scene = X.scene;
+  const refSpace = renderer.xr.getReferenceSpace();
+  const now = performance.now();
+  const dt = Math.min(0.05, (now - X.lastTime) / 1000); X.lastTime = now;
+  const head = renderer.xr.getCamera();
+  head.getWorldPosition(_v.head);
+  head.getWorldDirection(_v.cc);
+  _v.right.set(1, 0, 0).applyQuaternion(head.quaternion);
+  _v.up.set(0, 1, 0).applyQuaternion(head.quaternion);
+
+  let det = null;
+  if (frame && X.session) det = detectRing(frame, X.session, refSpace, X.mode !== 'none');
+
+  if (!det){
+    // 猶予: キープ中の一瞬の途切れは許す (タイマーをリセットせず輪を薄く表示して待つ)
+    if (X.mode !== 'none' && !X.needRelease && !X.busy){
+      if (!X.lostAt) X.lostAt = now;
+      if (now - X.lostAt <= X.graceMs){
+        X.ring.material.opacity = 0.45;
+        renderer.render(scene, X.camera);
+        return;
+      }
+    }
+    X.timer = 0; X.needRelease = false; X.mode = 'none';
+    X.lostAt = 0; X.smoothC = null;
+    X.ring.visible = false;
+    for (const t of X.tips) t.visible = false;
+    if (X.panel.visible && now > X.hideAt) X.panel.visible = false;
+  } else {
+    X.lostAt = 0;
+    X.ring.material.opacity = 1;
+    // 中心と半径の揺れを吸収 (指数平滑)
+    if (!X.smoothC){ X.smoothC = det.center.clone(); X.smoothR = det.radius; }
+    else { X.smoothC.lerp(det.center, 0.35); X.smoothR += (det.radius - X.smoothR) * 0.35; }
+    det = { ...det, center: X.smoothC.clone(), radius: X.smoothR };
+    // 輪と指先の表示
+    const pos = X.ring.geometry.getAttribute('position');
+    for (let i = 0; i < 49; i++){
+      const a = (i / 48) * Math.PI * 2;
+      const p = _v.g.copy(det.center)
+        .addScaledVector(_v.right, Math.cos(a) * det.radius)
+        .addScaledVector(_v.up, Math.sin(a) * det.radius);
+      pos.setXYZ(i, p.x, p.y, p.z);
+    }
+    pos.needsUpdate = true;
+    X.ring.material.color.set(X.needRelease ? 0x888888 : 0x37e0c8);
+    X.ring.visible = true;
+    let ti = 0;
+    for (const H of det.hands){
+      X.tips[ti].position.copy(H.thumbTip); X.tips[ti].visible = true; ti++;
+      X.tips[ti].position.copy(H.indexTip); X.tips[ti].visible = true; ti++;
+    }
+    for (; ti < 4; ti++) X.tips[ti].visible = false;
+    // パネルを輪の上に
+    X.panel.position.copy(det.center).add(_v.h.set(0, det.radius + 0.218, 0));
+    X.panel.lookAt(_v.head);
+    X.panel.visible = true;
+    X.hideAt = Math.max(X.hideAt, now + 1500);
+
+    if (!X.needRelease && !X.busy){
+      if (det.mode !== X.mode) X.timer = 0;
+      X.timer += dt;
+      if (X.timer < X.holdSeconds){
+        drawPanelThrottled('Hold the ring still... ' + Math.round(X.timer / X.holdSeconds * 100) + '%', null, now);
+      } else {
+        X.timer = 0; X.needRelease = true; X.busy = true;
+        captureXR(frame, det).finally(() => { X.busy = false; });
+      }
+    }
+    X.mode = det.mode;
+  }
+  renderer.render(scene, X.camera);
+}
+
+let lastDrawAt = 0, lastDrawnText = '';
+function drawPanelThrottled(text, preview, now){
+  if (text === lastDrawnText && !preview) return;
+  if (now - lastDrawAt < 120 && !preview) return;
+  lastDrawAt = now; lastDrawnText = text;
+  drawPanel(text, preview);
+}
+
+// ---- XRでの撮影: WebXR camera-access (XRWebGLBinding.getCameraImage) を試す ----
+function ensureQuad(gl){
+  if (X.quadProg) return true;
+  const vs = gl.createShader(gl.VERTEX_SHADER);
+  gl.shaderSource(vs, 'attribute vec2 p; varying vec2 vUv; void main(){ vUv = p*0.5+0.5; gl_Position = vec4(p,0.,1.); }');
+  gl.compileShader(vs);
+  const fs = gl.createShader(gl.FRAGMENT_SHADER);
+  gl.shaderSource(fs, 'precision mediump float; varying vec2 vUv; uniform sampler2D t; void main(){ gl_FragColor = texture2D(t, vUv); }');
+  gl.compileShader(fs);
+  const prog = gl.createProgram();
+  gl.attachShader(prog, vs); gl.attachShader(prog, fs); gl.linkProgram(prog);
+  if (!gl.getProgramParameter(prog, gl.LINK_STATUS)) return false;
+  X.quadProg = prog;
+  const buf = gl.createBuffer();
+  gl.bindBuffer(gl.ARRAY_BUFFER, buf);
+  gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1,-1, 1,-1, -1,1, 1,1]), gl.STATIC_DRAW);
+  X.quadBuf = buf;
+  X.fbo = gl.createFramebuffer();
+  X.fboTex = gl.createTexture();
+  return true;
+}
+
+async function captureXR(frame, det){
+  drawPanel(det.mode === 'two' ? 'Capturing (two-hand ring)...' : 'Capturing...', null);
+  let cropCanvas = null, failReason = '';
+  try {
+    const session = X.session, gl = X.renderer.getContext();
+    if (typeof XRWebGLBinding === 'undefined') throw new Error('no-binding');
+    if (!X.binding) X.binding = new XRWebGLBinding(session, gl);
+    const refSpace = X.renderer.xr.getReferenceSpace();
+    const pose = frame.getViewerPose(refSpace);
+    if (!pose) throw new Error('no-pose');
+    let view = null;
+    for (const v of pose.views) if (v.camera) { view = v; break; }
+    if (!view) throw new Error('no-camera-view');
+    const camTex = X.binding.getCameraImage(view.camera);
+    const w = view.camera.width, h = view.camera.height;
+    if (!camTex || !w || !h) throw new Error('no-camera-image');
+    if (!ensureQuad(gl)) throw new Error('quad-failed');
+    // カメラ画像を FBO に描いて読み出す
+    gl.bindTexture(gl.TEXTURE_2D, X.fboTex);
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, w, h, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
+    gl.bindFramebuffer(gl.FRAMEBUFFER, X.fbo);
+    gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, X.fboTex, 0);
+    gl.viewport(0, 0, w, h);
+    gl.useProgram(X.quadProg);
+    gl.bindBuffer(gl.ARRAY_BUFFER, X.quadBuf);
+    const loc = gl.getAttribLocation(X.quadProg, 'p');
+    gl.enableVertexAttribArray(loc); gl.vertexAttribPointer(loc, 2, gl.FLOAT, false, 0, 0);
+    gl.activeTexture(gl.TEXTURE0);
+    gl.bindTexture(gl.TEXTURE_2D, camTex);
+    gl.uniform1i(gl.getUniformLocation(X.quadProg, 't'), 0);
+    gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+    // Unity版と同じ視差補正: 視線延長上 1.5m 先を投影
+    const proj = new THREE.Matrix4().fromArray(view.projectionMatrix);
+    const viewM = new THREE.Matrix4().fromArray(view.transform.inverse.matrix);
+    const toPx = (world) => {
+      const v = world.clone().applyMatrix4(viewM).applyMatrix4(proj);
+      return { x: (v.x * 0.5 + 0.5) * w, y: (v.y * 0.5 + 0.5) * h };
+    };
+    const dist = Math.max(0.1, _v.head.distanceTo(det.center));
+    const dir = det.center.clone().sub(_v.head).normalize();
+    const aim = _v.head.clone().addScaledVector(dir, X.aimDistance);
+    const aimEdge = aim.clone().addScaledVector(_v.right, det.radius * (X.aimDistance / dist));
+    const pc = toPx(aim), pe = toPx(aimEdge);
+    const rPx = Math.max(Math.hypot(pc.x - pe.x, pc.y - pe.y), 112);
+    // 切り抜き範囲のピクセルだけ読む
+    let size = Math.round(Math.max(rPx * 2, 224));
+    size = Math.min(size, w, h);
+    let x0 = Math.max(0, Math.min(Math.round(pc.x - size / 2), w - size));
+    let y0 = Math.max(0, Math.min(Math.round(pc.y - size / 2), h - size));
+    const buf = new Uint8Array(size * size * 4);
+    gl.readPixels(x0, y0, size, size, gl.RGBA, gl.UNSIGNED_BYTE, buf);
+    gl.bindFramebuffer(gl.FRAMEBUFFER, session.renderState.baseLayer.framebuffer);
+    // ImageData化 (上下反転)
+    const img = new ImageData(size, size);
+    for (let y = 0; y < size; y++)
+      img.data.set(buf.subarray((size - 1 - y) * size * 4, (size - y) * size * 4), y * size * 4);
+    cropCanvas = document.createElement('canvas');
+    cropCanvas.width = size; cropCanvas.height = size;
+    cropCanvas.getContext('2d').putImageData(img, 0, 0);
+  } catch(e){
+    failReason = String(e && e.message || e);
+  }
+
+  if (!cropCanvas){
+    const msg = '輪の検出はできました。\nでもこのブラウザではカメラ映像を取得できませんでした（WebXR camera-access 未対応: ' + failReason + '）。\n切り抜き→検索はPCデモ / Unity版で動きます。';
+    drawPanel(msg, null);
+    setStatus('XR: 輪検出OK / カメラ映像は取得不可 (' + failReason + ')');
+    window.__ringlens.lastResult = msg;
+    return;
+  }
+  window.__ringlens.captures++;
+  window.__ringlens.lastCropSize = cropCanvas.width;
+  const dataUrl = cropCanvas.toDataURL('image/jpeg', 0.85);
+  const key = $('apiKey').value.trim();
+  if (!key){
+    const t = 'Crop OK (' + cropCanvas.width + 'x' + cropCanvas.height + ' px).\nNo API key, so no search is done.';
+    drawPanel(t, cropCanvas);
+    showResultPanel(dataUrl, t);
+    setStatus('XR: 切り抜きOK（キー未入力）');
+    return;
+  }
+  drawPanel('Searching...', cropCanvas);
+  try {
+    const ans = await askGemini(dataUrl);
+    drawPanel(ans, cropCanvas);
+    showResultPanel(dataUrl, ans);
+    setStatus('XR: 検索完了');
+  } catch(e){
+    drawPanel(String(e.message || e), cropCanvas);
+    setStatus('XR: 検索エラー');
+  }
+}
+
+$('btnXR').addEventListener('click', startXR);
+if (!navigator.xr) { $('btnXR').disabled = true; $('btnXR').textContent = 'Questで始める (このブラウザはWebXR未対応)'; }
+</script>
+</body>
+</html>

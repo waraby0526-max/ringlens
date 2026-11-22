@@ -1,0 +1,18 @@
+# ringlens — 輪っか系アプリ (Quest 3 WebXR)
+
+トンネル (Pinggy) 不要の固定URL配信版。GitHub Pages で公開。
+
+- 一覧: https://waraby0526-max.github.io/ringlens/ring_index.html
+- RingLens 本体: https://waraby0526-max.github.io/ringlens/ (index.html)
+
+## ファイル
+- `index.html` — RingLens 本体 (輪を0.6秒キープ → 切り抜き → Gemini認識)
+- `gum.html` — RingLens 抜け道カメラ版 [fist10]
+- `portal.html` — 輪ポータル (仮想ルーム＋裏世界ハント)
+- `ud_passthrough.html` — 裏世界パススルー
+- `mimic.html` — 擬態ハンター (輪で暴く)
+- `room_movie.mp4` / `monster.glb` — portal / ud_passthrough 用素材
+- `ring_index.html` — ページ一覧
+
+正本は `~/workspace/quest3/ringlens/webxr/` (凛のVM)。更新時は正本を直してから
+このフォルダ (`~/workspace/ringlens_pages/`) へコピーし、GitHubへ再アップロードする。

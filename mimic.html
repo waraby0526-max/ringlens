@@ -1,0 +1,871 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
+<title>擬態ハンター — 輪で暴いて霊ガンで撃つ (WebXR版)</title>
+<style>
+  html, body { margin:0; padding:0; height:100%; overflow:hidden;
+    font-family:"Hiragino Kaku Gothic ProN","Noto Sans JP",sans-serif; color:#eaf4ff;
+    background:
+      radial-gradient(1200px 700px at 70% 20%, #bfe3ff 0%, rgba(191,227,255,0) 60%),
+      radial-gradient(900px 600px at 20% 80%, #5a4a8c 0%, rgba(90,74,140,0) 55%),
+      linear-gradient(180deg, #2a3555 0%, #3d4a6b 55%, #22283d 100%); }
+  #app { position:fixed; inset:0; }
+  #app canvas { display:block; }
+  #ui { position:fixed; top:14px; left:14px; z-index:10; max-width:min(86vw,420px);
+    background:rgba(10,14,24,.70); border:1px solid rgba(234,244,255,.25); border-radius:12px;
+    padding:12px 14px; backdrop-filter:blur(4px); line-height:1.55; }
+  #ui h1 { font-size:16px; margin:0 0 4px; letter-spacing:.03em; }
+  #ui p { font-size:12.5px; margin:0 0 6px; opacity:.92; }
+  #status { font-size:12.5px; margin-top:6px; color:#bfe3ff; font-variant-numeric:tabular-nums; }
+  .btns { display:flex; flex-wrap:wrap; gap:6px; margin-top:8px; }
+  button { background:#1d4e79; color:#eaf6ff; border:1px solid rgba(255,255,255,.25); border-radius:9px;
+    padding:7px 10px; font-size:12.5px; cursor:pointer; }
+  button:disabled { opacity:.45; cursor:default; }
+  button.sub { background:rgba(255,255,255,.10); color:#eaf4ff; }
+  #hint { position:fixed; left:50%; bottom:16px; transform:translateX(-50%); z-index:10; font-size:12px;
+    background:rgba(10,14,24,.62); padding:7px 12px; border-radius:9px; border:1px solid rgba(234,244,255,.18); }
+</style>
+<script type="importmap">
+{ "imports": {
+  "three": "https://unpkg.com/three@0.160.0/build/three.module.js",
+  "three/addons/": "https://unpkg.com/three@0.160.0/examples/jsm/"
+} }
+</script>
+</head>
+<body>
+<div id="app"></div>
+<div id="ui">
+  <h1>擬態ハンター 👁️ [mimic2]</h1>
+  <p>部屋を歩く6人の中に、モンスターが1体だけ人に化けて混ざっています。
+  手で<b>輪</b>を作って1人ずつ覗くと、化けている奴だけ輪の中で<b>正体（紫の怪物）</b>が見えます。
+  0.6秒覗き続けると正体が露呈して全体に見えるようになるので、反対の手の<b>霊ガン</b>（指鉄砲→親指を立てて発射）で撃ってください。
+  擬態中は霊ガンが弾かれます。人間を撃つとミスです。</p>
+  <div class="btns">
+    <button id="btnAR">Questで始める (AR)</button>
+    <button id="btnPC" class="sub">PCプレビュー</button>
+  </div>
+  <div id="status">準備中…</div>
+</div>
+<div id="hint">Quest: 片手で輪→覗いて暴く ・ もう片手は指鉄砲→親指を立てて発射 ／ PC: 自動デモ（走査→露呈→射撃）</div>
+
+<script type="module">
+import * as THREE from 'three';
+
+const $ = id => document.getElementById(id);
+const statusEl = $('status');
+function setStatus(s){ statusEl.textContent = s; }
+const BUILD = 'mimic1';
+const CFG = {
+  walkerCount: 6,
+  revealSeconds: 0.6,     // 輪で覗き続けると露呈するまでの時間
+  exposedMs: 7000,        // 露呈が持続する時間 (過ぎると擬態に戻る)
+  mimicHP: 3,             // フルチャージ弾は2ダメージ
+  chargeSeconds: 1.1,
+  thrustSpeed: 1.0,
+  autoFireHold: 0.6,
+  cooldownMs: 700,
+  bulletSpeed: 18,
+  aimYawDeg: 8,        // 照準の左右補正角 (右手で左に逸れる対策・実機で調整)
+};
+const dbg = { build: BUILD, mode: 'boot', round: 1, kills: 0, shots: 0, hits: 0, mistakes: 0, shields: 0,
+  walkers: 0, mimicIdx: -1, ringActive: false, ringMode: 'none', inRing: false,
+  reveal: 0, exposed: false, mimicHP: CFG.mimicHP, state: 'disguised' };
+window.__mimic = dbg;
+
+// ================= 音 =================
+let AC = null, master = null;
+function initAudio(){
+  if (AC) { if (AC.state === 'suspended') AC.resume(); return; }
+  try { AC = new (window.AudioContext || window.webkitAudioContext)();
+    master = AC.createGain(); master.gain.value = 0.9; master.connect(AC.destination); } catch(e){ AC = null; }
+}
+function sweep(f0, f1, dur, vol, type){
+  if (!AC) return;
+  const t = AC.currentTime;
+  const o = AC.createOscillator(); o.type = type || 'sine';
+  o.frequency.setValueAtTime(f0, t);
+  o.frequency.exponentialRampToValueAtTime(Math.max(f1, 1), t + dur);
+  const g = AC.createGain();
+  g.gain.setValueAtTime(0, t);
+  g.gain.linearRampToValueAtTime(vol, t + 0.02);
+  g.gain.exponentialRampToValueAtTime(0.0001, t + dur);
+  o.connect(g); g.connect(master); o.start(t); o.stop(t + dur + 0.05);
+}
+function noiseBurst(dur, vol, freq){
+  if (!AC) return;
+  const t = AC.currentTime;
+  const len = Math.floor(AC.sampleRate * dur);
+  const buf = AC.createBuffer(1, len, AC.sampleRate);
+  const d = buf.getChannelData(0);
+  for (let i = 0; i < len; i++) d[i] = (Math.random() * 2 - 1) * (1 - i / len);
+  const src = AC.createBufferSource(); src.buffer = buf;
+  const f = AC.createBiquadFilter(); f.type = 'lowpass'; f.frequency.value = freq || 900;
+  const g = AC.createGain(); g.gain.value = vol;
+  src.connect(f); f.connect(g); g.connect(master); src.start(t);
+}
+function shotSound(full){ sweep(full ? 1600 : 1100, 180, 0.22, 0.20); noiseBurst(0.18, 0.25, 2400); }
+function hitSound(){ sweep(300, 90, 0.16, 0.22, 'square'); noiseBurst(0.12, 0.18, 1200); }
+function defeatSound(){ sweep(700, 60, 0.5, 0.26, 'sawtooth'); noiseBurst(0.45, 0.3, 700); }
+function roarSound(){ sweep(140, 42, 0.55, 0.30, 'sawtooth'); noiseBurst(0.4, 0.22, 500); sweep(90, 300, 0.3, 0.12, 'square'); }
+function shieldSound(){ sweep(880, 1500, 0.14, 0.16, 'triangle'); }
+function scanSound(){ sweep(500, 980, 0.10, 0.07, 'sine'); }
+
+// ================= Three 基本 =================
+const renderer = new THREE.WebGLRenderer({ antialias: true, alpha: true });
+renderer.setPixelRatio(devicePixelRatio);
+renderer.setSize(innerWidth, innerHeight);
+renderer.setClearColor(0x000000, 0);
+renderer.xr.enabled = true;
+renderer.xr.setReferenceSpaceType('local-floor');
+$('app').appendChild(renderer.domElement);
+
+const scene = new THREE.Scene();
+const camera = new THREE.PerspectiveCamera(68, innerWidth / innerHeight, 0.05, 80);
+camera.position.set(0, 1.35, 2.6);
+scene.add(new THREE.AmbientLight(0xdfeaff, 0.95));
+const sun = new THREE.DirectionalLight(0xffffff, 1.1);
+sun.position.set(2.5, 4.5, 2.0); scene.add(sun);
+const floor = new THREE.Mesh(new THREE.PlaneGeometry(14, 14),
+  new THREE.MeshStandardMaterial({ color: 0x2e3650, roughness: 1 }));
+floor.rotation.x = -Math.PI / 2; floor.position.y = 0; scene.add(floor);
+addEventListener('resize', () => {
+  camera.aspect = innerWidth / innerHeight; camera.updateProjectionMatrix();
+  renderer.setSize(innerWidth, innerHeight);
+});
+
+// ================= 歩行者 =================
+const SHIRTS = [0x3b82f6, 0xef4444, 0x22c55e, 0xf59e0b, 0xec4899, 0x8b5cf6, 0x14b8a6, 0xf97316];
+const PANTS  = [0x1f2937, 0x374151, 0x78350f, 0x1e3a5f, 0x4a044e, 0x3f3f46];
+const SKINS  = [0xf2c9a4, 0xe0ac82, 0xc68863, 0x8d5524];
+const HAIRS  = [0x1c1917, 0x44403c, 0x92400e, 0xd6d3d1, 0x7c2d12];
+function mat(color, rough){ return new THREE.MeshStandardMaterial({ color, roughness: rough == null ? 0.85 : rough }); }
+function box(w, h, d, color){
+  const m = new THREE.Mesh(new THREE.BoxGeometry(w, h, d), mat(color));
+  return m;
+}
+function limb(w, h, d, color){ // 上端が原点の振り子肢
+  const g = new THREE.Group();
+  const geo = new THREE.BoxGeometry(w, h, d); geo.translate(0, -h / 2, 0);
+  g.add(new THREE.Mesh(geo, mat(color)));
+  return g;
+}
+function buildHuman(i){
+  const g = new THREE.Group();
+  const shirt = SHIRTS[i % SHIRTS.length], pants = PANTS[i % PANTS.length];
+  const skin = SKINS[i % SKINS.length], hair = HAIRS[(i * 2 + 1) % HAIRS.length];
+  const legL = limb(0.11, 0.86, 0.13, pants); legL.position.set(-0.095, 0.88, 0); g.add(legL);
+  const legR = limb(0.11, 0.86, 0.13, pants); legR.position.set( 0.095, 0.88, 0); g.add(legR);
+  for (const leg of [legL, legR]){ const sh = box(0.12, 0.07, 0.24, 0x111111); sh.position.set(0, -0.84, 0.05); leg.add(sh); }
+  const torso = box(0.38, 0.58, 0.22, shirt); torso.position.y = 1.17; g.add(torso);
+  const armL = limb(0.09, 0.60, 0.10, shirt); armL.position.set(-0.245, 1.43, 0); g.add(armL);
+  const armR = limb(0.09, 0.60, 0.10, shirt); armR.position.set( 0.245, 1.43, 0); g.add(armR);
+  for (const arm of [armL, armR]){ const h = new THREE.Mesh(new THREE.SphereGeometry(0.05, 10, 8), mat(skin)); h.position.y = -0.62; arm.add(h); }
+  const neck = new THREE.Mesh(new THREE.CylinderGeometry(0.045, 0.05, 0.14, 10), mat(skin, 0.6));
+  neck.position.y = 1.50; g.add(neck);
+  const headG = new THREE.Group(); headG.position.y = 1.50; g.add(headG);
+  const head = new THREE.Mesh(new THREE.SphereGeometry(0.115, 18, 14), mat(skin, 0.6)); head.position.y = 0.15; headG.add(head);
+  const hairM = new THREE.Mesh(new THREE.SphereGeometry(0.12, 18, 12), mat(hair, 0.95));
+  hairM.scale.set(1, 0.82, 1); hairM.position.set(0, 0.20, -0.012); headG.add(hairM);
+  for (const sx of [-1, 1]){
+    const eye = new THREE.Mesh(new THREE.SphereGeometry(0.013, 8, 6), new THREE.MeshBasicMaterial({ color: 0x111111 }));
+    eye.position.set(sx * 0.042, 0.16, 0.108); headG.add(eye);
+  }
+  return { group: g, legL, legR, armL, armR, headG };
+}
+function buildMonster(){
+  const g = new THREE.Group();
+  const skinM = 0x6d28d9, skinM2 = 0x4c1d95, cloth = 0x2e1065;
+  const legL = limb(0.13, 0.86, 0.15, cloth); legL.position.set(-0.10, 0.88, 0); g.add(legL);
+  const legR = limb(0.13, 0.86, 0.15, cloth); legR.position.set( 0.10, 0.88, 0); g.add(legR);
+  const torso = box(0.46, 0.62, 0.30, skinM2); torso.position.y = 1.19; g.add(torso);
+  const belly = new THREE.Mesh(new THREE.SphereGeometry(0.20, 14, 10), mat(skinM, 0.55));
+  belly.scale.set(1, 1.15, 0.75); belly.position.set(0, 1.16, 0.06); g.add(belly);
+  const armL = limb(0.11, 0.72, 0.12, skinM); armL.position.set(-0.29, 1.45, 0); g.add(armL);
+  const armR = limb(0.11, 0.72, 0.12, skinM); armR.position.set( 0.29, 1.45, 0); g.add(armR);
+  for (const arm of [armL, armR]){
+    for (let c = 0; c < 3; c++){
+      const claw = new THREE.Mesh(new THREE.ConeGeometry(0.016, 0.11, 6), mat(0xe7e5e4, 0.35));
+      claw.rotation.x = Math.PI; claw.position.set((c - 1) * 0.035, -0.78, 0.01); arm.add(claw);
+    }
+  }
+  for (const sx of [-1, 1]){ // 肩の棘
+    const spike = new THREE.Mesh(new THREE.ConeGeometry(0.045, 0.20, 6), mat(0xddd6fe, 0.4));
+    spike.position.set(sx * 0.26, 1.56, 0); spike.rotation.z = sx * -0.5; g.add(spike);
+  }
+  const neck = new THREE.Mesh(new THREE.CylinderGeometry(0.06, 0.07, 0.14, 10), mat(skinM, 0.5));
+  neck.position.y = 1.52; g.add(neck);
+  const headG = new THREE.Group(); headG.position.y = 1.52; g.add(headG);
+  const head = new THREE.Mesh(new THREE.SphereGeometry(0.15, 18, 14), mat(skinM, 0.5)); head.position.y = 0.15; headG.add(head);
+  const jaw = box(0.20, 0.07, 0.16, skinM2); jaw.position.set(0, 0.03, 0.05); headG.add(jaw);
+  for (let fIdx = 0; fIdx < 4; fIdx++){
+    const fang = new THREE.Mesh(new THREE.ConeGeometry(0.012, 0.05, 5), mat(0xffffff, 0.3));
+    fang.rotation.x = Math.PI; fang.position.set(-0.06 + fIdx * 0.04, 0.055, 0.125); headG.add(fang);
+  }
+  for (const sx of [-1, 1]){ // 角
+    const horn = new THREE.Mesh(new THREE.ConeGeometry(0.04, 0.26, 7), mat(0xede9fe, 0.35));
+    horn.position.set(sx * 0.11, 0.34, -0.01); horn.rotation.z = sx * -0.55; headG.add(horn);
+    const eye = new THREE.Mesh(new THREE.SphereGeometry(0.030, 10, 8),
+      new THREE.MeshBasicMaterial({ color: 0xff2222 }));
+    eye.position.set(sx * 0.058, 0.17, 0.132); headG.add(eye);
+  }
+  const tail = new THREE.Group(); tail.position.set(0, 0.95, -0.14); g.add(tail);
+  const tailM = new THREE.Mesh(new THREE.CylinderGeometry(0.028, 0.012, 0.55, 7), mat(skinM, 0.5));
+  tailM.rotation.x = Math.PI / 2.6; tailM.position.z = -0.24; tail.add(tailM);
+  const light = new THREE.PointLight(0xa855f7, 1.4, 2.4, 1.7); light.position.set(0, 1.3, 0.2); g.add(light);
+  return { group: g, legL, legR, armL, armR, headG, tail };
+}
+const FRONT_ONLY = new URLSearchParams(location.search).has('front'); // ?front=1 で前方のみモード [mimic2]
+function randomTarget(){
+  if (FRONT_ONLY){ // 前方の扇形 (約±55°) の中だけを歩く
+    const a = (Math.random() * 2 - 1) * 0.96;
+    const r = 1.4 + Math.random() * 1.7;
+    return new THREE.Vector3(Math.sin(a) * r, 0, -Math.cos(a) * r);
+  }
+  const a = Math.random() * Math.PI * 2;
+  const r = 1.15 + Math.random() * 1.9;
+  return new THREE.Vector3(Math.cos(a) * r, 0, Math.sin(a) * r - 0.4);
+}
+class Walker {
+  constructor(i){
+    this.root = new THREE.Group();
+    this.body = new THREE.Group(); this.root.add(this.body);
+    this.human = buildHuman(i); this.body.add(this.human.group);
+    this.monster = buildMonster(); this.monster.group.visible = false; this.body.add(this.monster.group);
+    // 露呈マーカー (赤い輪 + HPバー)
+    this.marker = new THREE.Mesh(new THREE.TorusGeometry(0.21, 0.016, 8, 32),
+      new THREE.MeshBasicMaterial({ color: 0xef4444, transparent: true, opacity: 0.95, depthWrite: false }));
+    this.marker.rotation.x = Math.PI / 2; this.marker.position.y = 1.86; this.marker.visible = false;
+    this.marker.renderOrder = 20; this.root.add(this.marker);
+    const barBg = new THREE.Mesh(new THREE.PlaneGeometry(0.56, 0.06),
+      new THREE.MeshBasicMaterial({ color: 0x111111, transparent: true, opacity: 0.75, depthWrite: false }));
+    barBg.position.y = 2.02; barBg.renderOrder = 21; this.root.add(barBg); this.barBg = barBg;
+    const barFg = new THREE.Mesh(new THREE.PlaneGeometry(0.54, 0.042),
+      new THREE.MeshBasicMaterial({ color: 0x4ade80, depthWrite: false }));
+    barFg.position.set(0, 2.02, 0.002); barFg.renderOrder = 22; this.root.add(barFg);
+    this.barFg = barFg; this.barBg.visible = false; this.barFg.visible = false;
+    this.pos = randomTarget(); this.root.position.copy(this.pos);
+    this.target = randomTarget();
+    this.speed = 0.34 + Math.random() * 0.22;
+    this.baseSpeed = this.speed;
+    this.phase = Math.random() * 6;
+    this.pauseUntil = 0; this.heading = Math.random() * Math.PI * 2;
+    this.panicUntil = 0; this.flashAt = -1e9; this.dead = false;
+    this.scale = 0.96 + Math.random() * 0.09;
+    this.root.scale.setScalar(this.scale);
+    scene.add(this.root);
+  }
+  chest(out){ return out.copy(this.root.position).setY(1.25 * this.scale); }
+  setForm(monsterForm){
+    this.human.group.visible = !monsterForm;
+    this.monster.group.visible = monsterForm;
+  }
+  update(dt, now, speedMul){
+    if (this.dead) return;
+    const cur = this.monster.group.visible ? this.monster : this.human;
+    let moving = 0;
+    if (now < this.panicUntil){
+      // 人間を誤射された驚き: その場で震える
+      this.body.position.x = (Math.random() - 0.5) * 0.02;
+    } else if (now >= this.pauseUntil){
+      this.body.position.x = 0;
+      const to = _tmpV.copy(this.target).sub(this.root.position); to.y = 0;
+      const dist = to.length();
+      if (dist < 0.12){
+        this.pauseUntil = now + 600 + Math.random() * 1800;
+        this.target = randomTarget();
+      } else {
+        to.normalize();
+        const desired = Math.atan2(to.x, to.z);
+        let dh = desired - this.heading;
+        while (dh > Math.PI) dh -= Math.PI * 2;
+        while (dh < -Math.PI) dh += Math.PI * 2;
+        this.heading += THREE.MathUtils.clamp(dh, -2.6 * dt, 2.6 * dt);
+        const sp = this.speed * (speedMul || 1);
+        this.root.position.addScaledVector(to, Math.min(sp * dt, dist));
+        moving = sp;
+        this.phase += dt * (4.2 + sp * 3.2);
+      }
+    }
+    this.root.rotation.y = this.heading;
+    const sw = moving > 0 ? Math.sin(this.phase) * 0.48 : 0;
+    cur.legL.rotation.x = sw; cur.legR.rotation.x = -sw;
+    cur.armL.rotation.x = -sw * 0.8; cur.armR.rotation.x = sw * 0.8;
+    this.body.position.y = moving > 0 ? Math.abs(Math.sin(this.phase)) * 0.035 : 0;
+    if (this.monster.group.visible) this.monster.tail.rotation.y = Math.sin(now / 240) * 0.5;
+    if (this.marker.visible) this.marker.rotation.z += dt * 1.8;
+    // 被弾フラッシュ
+    const flash = now - this.flashAt < 130;
+    this.body.traverse(o => { if (o.isMesh && o.material && o.material.emissive) o.material.emissive.setHex(flash ? 0x661111 : 0x000000); });
+  }
+}
+const _tmpV = new THREE.Vector3();
+const walkers = [];
+for (let i = 0; i < CFG.walkerCount; i++) walkers.push(new Walker(i));
+dbg.walkers = walkers.length;
+if (FRONT_ONLY){ dbg.frontOnly = true; const h1 = document.querySelector('h1'); if (h1) h1.textContent += '（前方のみ）'; }
+
+// ================= ゲーム状態 =================
+const game = {
+  mimic: null, state: 'disguised', // disguised | exposed | dead
+  reveal: 0, exposedUntil: 0, hp: CFG.mimicHP, respawnAt: 0, roundStartedAt: performance.now(),
+};
+function updateMimicBar(){
+  if (!game.mimic) return;
+  const r = Math.max(game.hp, 0) / CFG.mimicHP;
+  game.mimic.barFg.scale.x = Math.max(r, 0.001);
+  game.mimic.barFg.position.x = -0.27 * (1 - r);
+  game.mimic.barFg.material.color.set(r > 0.5 ? 0x4ade80 : (r > 0.25 ? 0xfacc15 : 0xef4444));
+}
+function newRound(now){
+  for (const w of walkers){
+    w.dead = false; w.root.visible = true; w.setForm(false);
+    w.marker.visible = false; w.barBg.visible = false; w.barFg.visible = false;
+    w.root.position.copy(randomTarget()); w.target = randomTarget();
+    w.speed = w.baseSpeed * (1 + (dbg.round - 1) * 0.07);
+    w.flashAt = -1e9;
+  }
+  game.mimic = walkers[Math.floor(Math.random() * walkers.length)];
+  dbg.mimicIdx = walkers.indexOf(game.mimic);
+  game.state = 'disguised'; game.reveal = 0; game.hp = CFG.mimicHP;
+  game.exposedUntil = 0; game.roundStartedAt = now;
+  updateMimicBar(); syncDbg();
+}
+function syncDbg(){
+  dbg.reveal = +game.reveal.toFixed(3);
+  dbg.exposed = game.state === 'exposed';
+  dbg.state = game.state;
+  dbg.mimicHP = game.hp;
+  dbg.round = dbg.round;
+}
+function exposeMimic(now){
+  game.state = 'exposed';
+  game.exposedUntil = now + CFG.exposedMs;
+  game.mimic.setForm(true);
+  game.mimic.marker.visible = true;
+  game.mimic.barBg.visible = true; game.mimic.barFg.visible = true;
+  roarSound();
+}
+function damageMimic(dmg, now){
+  game.hp -= dmg; dbg.hits++;
+  game.mimic.flashAt = now;
+  updateMimicBar(); hitSound();
+  if (game.hp <= 0){
+    game.state = 'dead'; dbg.kills++;
+    game.mimic.dead = true;
+    burst(game.mimic.chest(_tmpV), 0xa855f7);
+    burst(game.mimic.chest(_tmpV), 0xef4444);
+    defeatSound();
+    game.mimic.root.visible = false;
+    game.respawnAt = now + 2600;
+  } else {
+    game.exposedUntil = Math.max(game.exposedUntil, now + 2600); // 撃たれると少し粘る
+  }
+  syncDbg();
+}
+
+// ================= パーティクル =================
+const bursts = [];
+function burst(pos, color){
+  const n = 40;
+  const geo = new THREE.BufferGeometry();
+  const p = new Float32Array(n * 3); const vel = [];
+  for (let i = 0; i < n; i++){
+    p[i*3] = pos.x; p[i*3+1] = pos.y; p[i*3+2] = pos.z;
+    vel.push(new THREE.Vector3((Math.random()-0.5), (Math.random()-0.5), (Math.random()-0.5)).normalize().multiplyScalar(0.7 + Math.random() * 1.6));
+  }
+  geo.setAttribute('position', new THREE.BufferAttribute(p, 3));
+  const pts = new THREE.Points(geo, new THREE.PointsMaterial({ color: color || 0x9fd8ff,
+    size: 0.035, transparent: true, opacity: 1, blending: THREE.AdditiveBlending, depthWrite: false }));
+  pts.frustumCulled = false; scene.add(pts);
+  bursts.push({ pts, vel, life: 0, ttl: 0.7 });
+}
+function updateBursts(dt){
+  for (let i = bursts.length - 1; i >= 0; i--){
+    const b = bursts[i]; b.life += dt;
+    const arr = b.pts.geometry.attributes.position.array;
+    for (let j = 0; j < b.vel.length; j++){
+      arr[j*3] += b.vel[j].x * dt; arr[j*3+1] += b.vel[j].y * dt; arr[j*3+2] += b.vel[j].z * dt;
+      b.vel[j].y -= 1.4 * dt;
+    }
+    b.pts.geometry.attributes.position.needsUpdate = true;
+    b.pts.material.opacity = Math.max(1 - b.life / b.ttl, 0);
+    if (b.life >= b.ttl){ scene.remove(b.pts); b.pts.geometry.dispose(); b.pts.material.dispose(); bursts.splice(i, 1); }
+  }
+}
+
+// ================= 輪の検出 (lens.html の実績ロジック) =================
+const _v = {}; for (const k of ['a','b','c','d','e','f']) _v[k] = new THREE.Vector3();
+function jointPos(frame, hand, name, refSpace, out){
+  const space = hand.get(name); if (!space) return false;
+  const pose = frame.getJointPose(space, refSpace); if (!pose) return false;
+  out.copy(pose.transform.position); return true;
+}
+function readHand(frame, src, refSpace){
+  if (!src.hand) return null;
+  const h = src.hand, s = {};
+  const ok = jointPos(frame, h, 'thumb-tip', refSpace, _v.a) &&
+             jointPos(frame, h, 'index-finger-tip', refSpace, _v.b) &&
+             jointPos(frame, h, 'index-finger-phalanx-proximal', refSpace, _v.c) &&
+             jointPos(frame, h, 'thumb-phalanx-proximal', refSpace, _v.d);
+  if (!ok) return null;
+  s.thumbTip = _v.a.clone(); s.indexTip = _v.b.clone(); s.indexBase = _v.c.clone(); s.thumbBase = _v.d.clone();
+  return s;
+}
+function fitCircle(pts){
+  const c = new THREE.Vector3(); for (const p of pts) c.add(p); c.divideScalar(pts.length);
+  let r = 0; for (const p of pts) r = Math.max(r, c.distanceTo(p));
+  return { center: c, radius: r };
+}
+function detectRing(frame, session, refSpace){
+  let L = null, R = null;
+  for (const src of session.inputSources){
+    if (!src.hand) continue;
+    const s = readHand(frame, src, refSpace); if (!s) continue;
+    if (src.handedness === 'left') L = s; else if (src.handedness === 'right') R = s;
+  }
+  if (L && R){
+    if (L.thumbTip.distanceTo(R.thumbTip) <= 0.040 && L.indexTip.distanceTo(R.indexTip) <= 0.040){
+      const fc = fitCircle([R.thumbTip, L.thumbTip, R.indexTip, L.indexTip, R.indexBase, L.indexBase, R.thumbBase, L.thumbBase]);
+      const gap = L.thumbTip.clone().add(R.thumbTip).multiplyScalar(0.5)
+        .distanceTo(L.indexTip.clone().add(R.indexTip).multiplyScalar(0.5));
+      if (gap >= 0.06) return { mode: 'two', ...fc };
+    }
+  }
+  for (const H of [R, L]){
+    if (!H) continue;
+    if (H.thumbTip.distanceTo(H.indexTip) <= 0.030){
+      const fc = fitCircle([H.thumbTip, H.indexTip, H.indexBase, H.thumbBase]);
+      return { mode: 'one', ...fc };
+    }
+  }
+  return null;
+}
+// 輪の表示
+const ringGeo = new THREE.BufferGeometry();
+ringGeo.setAttribute('position', new THREE.BufferAttribute(new Float32Array(49 * 3), 3));
+const ringLine = new THREE.LineLoop(ringGeo,
+  new THREE.LineBasicMaterial({ color: 0x37e0c8, depthTest: false, transparent: true }));
+ringLine.frustumCulled = false; ringLine.renderOrder = 999; ringLine.visible = false;
+scene.add(ringLine);
+function drawRingLine(center, radius, right, up){
+  const pos = ringGeo.getAttribute('position');
+  for (let i = 0; i < 49; i++){
+    const a = (i / 48) * Math.PI * 2;
+    pos.setXYZ(i,
+      center.x + right.x * Math.cos(a) * radius + up.x * Math.sin(a) * radius,
+      center.y + right.y * Math.cos(a) * radius + up.y * Math.sin(a) * radius,
+      center.z + right.z * Math.cos(a) * radius + up.z * Math.sin(a) * radius);
+  }
+  pos.needsUpdate = true; ringLine.visible = true;
+}
+// 「輪越しに見ている」判定: カメラ→対象 の方向が、カメラ→輪中心 の方向から
+// 輪の見かけの半径 (角度) 以内にあり、対象が輪より奥にあること
+const _toT = new THREE.Vector3(), _toR = new THREE.Vector3();
+function throughRing(camPos, ringCenter, ringRadius, target){
+  _toR.copy(ringCenter).sub(camPos);
+  const dR = _toR.length(); if (dR < 0.05) return false;
+  _toT.copy(target).sub(camPos);
+  const dT = _toT.length(); if (dT < dR + 0.15) return false;
+  const ang = _toT.normalize().angleTo(_toR.normalize());
+  const ringAng = Math.atan2(ringRadius, dR);
+  return ang < ringAng * 1.08;
+}
+
+// ================= 霊ガン (reigan2 移植・両手) =================
+class Gun {
+  constructor(){
+    this.orb = new THREE.Mesh(new THREE.SphereGeometry(0.02, 14, 12),
+      new THREE.MeshBasicMaterial({ color: 0xbfe9ff, transparent: true, opacity: 0.95,
+        blending: THREE.AdditiveBlending, depthWrite: false }));
+    this.orb.visible = false; this.orb.frustumCulled = false; this.orb.renderOrder = 999;
+    scene.add(this.orb);
+    this.charge = 0; this.why = '見えない'; this.gunSince = null; this.fullSince = null;
+    this.coolUntil = 0; this.lastWrist = null; this.vel = new THREE.Vector3(); this.humOsc = null;
+    this.thumbUp = false; this.thumbD = 0;
+  }
+  setHum(on, charge){
+    if (!AC) return;
+    if (on && !this.humOsc){
+      const o = AC.createOscillator(); o.type = 'sawtooth'; o.frequency.value = 70;
+      const f = AC.createBiquadFilter(); f.type = 'lowpass'; f.frequency.value = 500;
+      const g = AC.createGain(); g.gain.value = 0.0;
+      o.connect(f); f.connect(g); g.connect(master); o.start();
+      this.humOsc = { o, g };
+    }
+    if (this.humOsc){
+      const t = AC.currentTime;
+      this.humOsc.o.frequency.setTargetAtTime(70 + charge * 190, t, 0.05);
+      this.humOsc.g.gain.setTargetAtTime(on ? 0.012 + charge * 0.02 : 0, t, 0.06);
+      if (!on && this.charge <= 0){ try { this.humOsc.o.stop(t + 0.15); } catch(e){} this.humOsc = null; }
+    }
+  }
+}
+const guns = { left: new Gun(), right: new Gun() };
+guns.left.aimYawSign = 1; guns.right.aimYawSign = -1; // 左手は+、右手は- へ補正
+const _aim = new THREE.Vector3(), _tip = new THREE.Vector3(), _wristV = new THREE.Vector3();
+const _upV = new THREE.Vector3();
+function readGunWhy(frame, hand, refSpace){
+  const FN = { 'index-finger': '人差し指', 'middle-finger': '中指', 'ring-finger': '薬指', 'pinky-finger': '小指' };
+  if (!jointPos(frame, hand, 'index-finger-phalanx-proximal', refSpace, _v.c)) return '見えない';
+  if (!jointPos(frame, hand, 'index-finger-tip', refSpace, _v.d)) return '見えない';
+  if (_v.d.distanceTo(_v.c) <= 0.075) return '人差し指が折';
+  for (const f of ['middle-finger', 'ring-finger', 'pinky-finger']){
+    if (!jointPos(frame, hand, f + '-phalanx-proximal', refSpace, _v.c)) return '見えない';
+    if (!jointPos(frame, hand, f + '-tip', refSpace, _v.d)) return '見えない';
+    if (_v.d.distanceTo(_v.c) > 0.07) return FN[f] + 'が伸';
+  }
+  return 'OK';
+}
+function readAim(frame, hand, refSpace){
+  if (!jointPos(frame, hand, 'index-finger-phalanx-proximal', refSpace, _v.c)) return false;
+  if (!jointPos(frame, hand, 'index-finger-tip', refSpace, _tip)) return false;
+  _aim.copy(_tip).sub(_v.c);
+  if (_aim.lengthSq() < 1e-8) return false;
+  _aim.normalize();
+  return true;
+}
+const _thumbT = new THREE.Vector3(), _midP = new THREE.Vector3();
+function readThumbUp(gun, frame, hand, refSpace){
+  if (!jointPos(frame, hand, 'thumb-tip', refSpace, _thumbT)) return false;
+  if (!jointPos(frame, hand, 'middle-finger-phalanx-proximal', refSpace, _midP)) return false;
+  gun.thumbD = _thumbT.distanceTo(_midP);
+  if (gun.thumbD > 0.058) gun.thumbUp = true;
+  else if (gun.thumbD < 0.046) gun.thumbUp = false;
+  return gun.thumbUp;
+}
+function stepGun(gun, frame, hand, refSpace, dt, now){
+  gun.why = readGunWhy(frame, hand, refSpace);
+  const isGun = gun.why === 'OK' && now >= gun.coolUntil;
+  const hasAim = readAim(frame, hand, refSpace);
+  if (hasAim && gun.aimYawSign){ // 照準補正 [reigan3]: 実機で右手の弾が左へ逸れた対策。手ごとに左右へ回す (値はCFG.aimYawDegで調整)
+    _upV.set(0, 1, 0).addScaledVector(_aim, -_aim.y);
+    if (_upV.lengthSq() > 1e-4){ _upV.normalize(); _aim.applyAxisAngle(_upV, gun.aimYawSign * CFG.aimYawDeg * Math.PI / 180); }
+  }
+  const thumbWasUp = gun.thumbUp;
+  const thumbNowUp = readThumbUp(gun, frame, hand, refSpace);
+  const thumbEdge = thumbNowUp && !thumbWasUp;
+  let thrust = 0;
+  if (jointPos(frame, hand, 'wrist', refSpace, _wristV)){
+    if (gun.lastWrist && dt > 0){
+      gun.vel.copy(_wristV).sub(gun.lastWrist).divideScalar(dt);
+      if (hasAim) thrust = gun.vel.dot(_aim);
+    }
+    if (!gun.lastWrist) gun.lastWrist = new THREE.Vector3();
+    gun.lastWrist.copy(_wristV);
+  }
+  if (isGun && hasAim){
+    if (gun.gunSince === null) gun.gunSince = now;
+    gun.charge = Math.min((now - gun.gunSince) / (CFG.chargeSeconds * 1000), 1);
+    if (gun.charge >= 1 && gun.fullSince === null) gun.fullSince = now;
+    const thumbFire = thumbEdge && gun.charge >= 0.4;
+    const thrustFire = gun.charge >= 0.25 && thrust > CFG.thrustSpeed;
+    const autoFire = gun.fullSince !== null && now - gun.fullSince >= CFG.autoFireHold * 1000;
+    if (thumbFire || thrustFire || autoFire){
+      fireBullet(_tip, _aim, gun.charge >= 0.99);
+      gun.charge = 0; gun.gunSince = null; gun.fullSince = null; gun.coolUntil = now + CFG.cooldownMs;
+      gun.setHum(false, 0);
+    }
+  } else {
+    gun.gunSince = null; gun.fullSince = null;
+    gun.charge = Math.max(gun.charge - dt * 3, 0);
+  }
+  if (hasAim && (gun.charge > 0.02 || gun.why === 'OK')){
+    gun.orb.visible = true;
+    gun.orb.position.copy(_tip).addScaledVector(_aim, 0.015);
+    gun.orb.scale.setScalar(0.6 + gun.charge * 1.6 + Math.random() * 0.15);
+  } else gun.orb.visible = false;
+  gun.setHum(gun.charge > 0.02, gun.charge);
+}
+
+// ================= 弾 =================
+const bullets = [];
+function fireBullet(origin, dir, full){
+  const grp = new THREE.Group();
+  const core = new THREE.Mesh(new THREE.SphereGeometry(full ? 0.045 : 0.03, 14, 12),
+    new THREE.MeshBasicMaterial({ color: 0xffffff, depthWrite: false }));
+  const glow = new THREE.Mesh(new THREE.SphereGeometry(full ? 0.085 : 0.06, 14, 12),
+    new THREE.MeshBasicMaterial({ color: 0x38bdf8, transparent: true, opacity: 0.45,
+      blending: THREE.AdditiveBlending, depthWrite: false }));
+  grp.add(glow); grp.add(core);
+  grp.position.copy(origin);
+  grp.add(new THREE.PointLight(0x7dd3fc, 1.6, 2.2, 1.6));
+  scene.add(grp);
+  bullets.push({ grp, dir: dir.clone(), dmg: full ? 2 : 1, life: 0 });
+  dbg.shots++;
+  shotSound(full);
+  burst(origin, 0x7dd3fc);
+}
+const _hitV = new THREE.Vector3();
+function updateBullets(dt, now){
+  for (let i = bullets.length - 1; i >= 0; i--){
+    const b = bullets[i]; b.life += dt;
+    b.grp.position.addScaledVector(b.dir, CFG.bulletSpeed * dt);
+    let dead = b.life > 2.2;
+    if (!dead){
+      for (const w of walkers){
+        if (w.dead || !w.root.visible) continue;
+        w.chest(_hitV);
+        if (b.grp.position.distanceTo(_hitV) < 0.38){
+          dead = true;
+          if (w === game.mimic){
+            if (game.state === 'exposed'){
+              burst(b.grp.position, 0xfde68a);
+              damageMimic(b.dmg, now);
+            } else { // 擬態中は弾かれる
+              dbg.shields++;
+              burst(b.grp.position, 0x67e8f9);
+              shieldSound();
+            }
+          } else { // 人間を撃った = ミス
+            dbg.mistakes++;
+            w.panicUntil = now + 1100; w.flashAt = now;
+            burst(b.grp.position, 0xfca5a5);
+            sweep(220, 110, 0.25, 0.2, 'square');
+          }
+          break;
+        }
+      }
+    }
+    if (dead){ scene.remove(b.grp); bullets.splice(i, 1); }
+  }
+}
+
+// ================= XR内ステータスパネル =================
+const panelCanvas = document.createElement('canvas');
+panelCanvas.width = 640; panelCanvas.height = 264;
+const panelTex = new THREE.CanvasTexture(panelCanvas);
+const panel = new THREE.Mesh(new THREE.PlaneGeometry(0.48, 0.198),
+  new THREE.MeshBasicMaterial({ map: panelTex, transparent: true, depthTest: false }));
+panel.renderOrder = 1000; panel.frustumCulled = false; panel.visible = false;
+scene.add(panel);
+let panelAt = 0;
+function drawPanel(now){
+  if (now - panelAt < 200) return; panelAt = now;
+  const g = panelCanvas.getContext('2d');
+  g.clearRect(0, 0, 640, 264);
+  g.fillStyle = 'rgba(0,0,0,0.62)'; g.fillRect(0, 0, 640, 264);
+  g.font = '29px sans-serif'; g.textBaseline = 'top';
+  if (game.state === 'exposed'){
+    g.fillStyle = '#fda4af';
+    g.fillText('⚠ 正体露呈！ あと ' + Math.max((game.exposedUntil - now) / 1000, 0).toFixed(1) + '秒 HP ' + game.hp + '/' + CFG.mimicHP, 24, 20);
+  } else if (game.state === 'dead'){
+    g.fillStyle = '#4ade80'; g.fillText('撃破！ 次のラウンド準備中…', 24, 20);
+  } else {
+    g.fillStyle = dbg.inRing ? '#fda4af' : '#ffffff';
+    g.fillText(dbg.inRing ? ('走査中… 正体が浮かぶ ' + Math.round(game.reveal * 100) + '%') : '輪で1人ずつ覗いて探せ', 24, 20);
+  }
+  const line = (gun, label, y) => {
+    g.fillStyle = gun.charge > 0 ? '#7dd3fc' : '#dbeafe';
+    g.font = '25px sans-serif';
+    const st = gun.why === 'OK' ? ('霊ガン溜め ' + Math.round(gun.charge * 100) + '%') : '指鉄砲: ' + gun.why;
+    g.fillText(label + ' ' + st + ' 親指' + Math.round(gun.thumbD * 100) + 'cm' + (gun.thumbUp ? '(立)' : ''), 24, y);
+  };
+  line(guns.right, '右手', 74); line(guns.left, '左手', 122);
+  g.fillStyle = '#fde68a'; g.font = '27px sans-serif';
+  g.fillText('ラウンド ' + dbg.round + ' / 撃破 ' + dbg.kills + ' / ミス ' + dbg.mistakes + ' / 弾かれ ' + dbg.shields, 24, 178);
+  g.fillStyle = '#a5b4fc'; g.font = '22px sans-serif';
+  g.fillText('[mimic2] 輪: ' + dbg.ringMode + (dbg.ringActive ? ' ON' : ' OFF'), 24, 224);
+  panelTex.needsUpdate = true;
+}
+const _fwd2 = new THREE.Vector3(), _camPos3 = new THREE.Vector3();
+function placePanel(){
+  camera.getWorldPosition(_camPos3);
+  camera.getWorldDirection(_fwd2);
+  panel.position.copy(_camPos3).addScaledVector(_fwd2, 0.95);
+  panel.position.y -= 0.44;
+  panel.lookAt(_camPos3);
+}
+
+// ================= PCプレビュー =================
+let pcMode = false;
+const pcRing = new THREE.Mesh(new THREE.TorusGeometry(0.09, 0.007, 10, 40),
+  new THREE.MeshBasicMaterial({ color: 0x37e0c8 }));
+pcRing.visible = false; scene.add(pcRing);
+const dummyHand = new THREE.Group();
+{
+  const fist = new THREE.Mesh(new THREE.SphereGeometry(0.045, 16, 12),
+    new THREE.MeshStandardMaterial({ color: 0xd9a066, roughness: 0.7 }));
+  fist.scale.set(1, 0.85, 1.1); dummyHand.add(fist);
+  const idx = new THREE.Mesh(new THREE.CylinderGeometry(0.011, 0.012, 0.11, 8),
+    new THREE.MeshStandardMaterial({ color: 0xd9a066, roughness: 0.7 }));
+  idx.name = 'idx'; dummyHand.add(idx);
+  dummyHand.visible = false; scene.add(dummyHand);
+}
+let pcMouseAt = 0, pcMouseNX = 0.5, pcMouseNY = 0.5, pcCycle = 0, pcFired = false;
+addEventListener('mousemove', e => {
+  pcMouseNX = e.clientX / innerWidth; pcMouseNY = e.clientY / innerHeight; pcMouseAt = performance.now();
+});
+const _pcOrigin = new THREE.Vector3(), _pcDir = new THREE.Vector3(), _pcTarget = new THREE.Vector3(),
+      _camPos = new THREE.Vector3(), _ringC = new THREE.Vector3(), _chest = new THREE.Vector3();
+
+// ================= メインループ =================
+let lastT = performance.now(), scanBeepAt = 0;
+newRound(performance.now());
+function loop(t, frame){
+  const now = performance.now();
+  const dt = Math.min((now - lastT) / 1000, 0.05); lastT = now;
+  const presenting = renderer.xr.isPresenting;
+  floor.visible = !presenting;
+  camera.getWorldPosition(_camPos);
+  let ring = null; // {center, radius, mode}
+
+  if (presenting && frame){
+    const session = renderer.xr.getSession();
+    const refSpace = renderer.xr.getReferenceSpace();
+    const seen = { left: false, right: false };
+    for (const src of session.inputSources){
+      if (!src.hand) continue;
+      const gun = guns[src.handedness]; if (!gun) continue;
+      seen[src.handedness] = true;
+      stepGun(gun, frame, src.hand, refSpace, dt, now);
+    }
+    for (const k of ['left', 'right']) if (!seen[k]){ guns[k].why = '見えない'; guns[k].charge = 0; guns[k].orb.visible = false; }
+    ring = detectRing(frame, session, refSpace);
+    if (ring){
+      const head = renderer.xr.getCamera();
+      const hr = new THREE.Vector3(1, 0, 0).applyQuaternion(head.quaternion);
+      const hu = new THREE.Vector3(0, 1, 0).applyQuaternion(head.quaternion);
+      drawRingLine(ring.center, ring.radius * 0.85, hr, hu);
+    } else ringLine.visible = false;
+    panel.visible = true; drawPanel(now); placePanel();
+    dbg.mode = 'xr';
+  } else if (pcMode){
+    dbg.mode = 'pc';
+    camera.lookAt(0, 1.1, -0.4);
+    // --- PCの輪: 露呈前は自動で擬態を走査 (マウス操作があればそちら優先)、露呈後は引っ込む
+    if (game.state === 'disguised' && game.mimic){
+      pcRing.visible = true;
+      if (now - pcMouseAt < 3500){
+        // マウス位置を奥行き1.1mの面に置く
+        const ndc = new THREE.Vector3((pcMouseNX - 0.5) * 2, -(pcMouseNY - 0.5) * 2, 0.5).unproject(camera);
+        _ringC.copy(ndc).sub(_camPos).normalize().multiplyScalar(1.1).add(_camPos);
+      } else {
+        game.mimic.chest(_chest);
+        _ringC.copy(_camPos).lerp(_chest, 0.45);
+      }
+      pcRing.position.copy(_ringC);
+      pcRing.lookAt(_camPos);
+      ring = { center: _ringC.clone(), radius: 0.09, mode: 'pc' };
+    } else {
+      pcRing.visible = false;
+    }
+    // --- PCの霊ガン: 露呈後に自動で溜め→発射を繰り返す
+    const gun = guns.right;
+    if (game.state === 'exposed' && game.mimic){
+      game.mimic.chest(_pcTarget);
+      _pcOrigin.set(0.38, 0.92, 1.9);
+      _pcDir.copy(_pcTarget).sub(_pcOrigin).normalize();
+      dummyHand.visible = true;
+      dummyHand.position.copy(_pcOrigin);
+      const idx = dummyHand.getObjectByName('idx');
+      idx.position.copy(_pcDir).multiplyScalar(0.075);
+      idx.quaternion.setFromUnitVectors(new THREE.Vector3(0, 1, 0), _pcDir);
+      pcCycle += dt;
+      const CYCLE = CFG.chargeSeconds + 0.9;
+      const ph = pcCycle % CYCLE;
+      if (ph < CFG.chargeSeconds){
+        gun.charge = ph / CFG.chargeSeconds; gun.why = 'OK'; pcFired = false;
+        gun.orb.visible = true;
+        gun.orb.position.copy(_pcOrigin).addScaledVector(_pcDir, 0.14);
+        gun.orb.scale.setScalar(0.6 + gun.charge * 1.6);
+      } else {
+        if (!pcFired){
+          pcFired = true;
+          fireBullet(_pcOrigin.clone().addScaledVector(_pcDir, 0.15), _pcDir, true);
+        }
+        gun.charge = 0; gun.orb.visible = false;
+      }
+    } else {
+      dummyHand.visible = false; gun.charge = 0; gun.orb.visible = false; pcCycle = 0;
+    }
+    panel.visible = false;
+  }
+
+  // --- 輪越し判定と露呈進行
+  dbg.ringActive = !!ring;
+  dbg.ringMode = ring ? ring.mode : 'none';
+  let inRingNow = false;
+  if (ring && game.mimic && game.state === 'disguised'){
+    game.mimic.chest(_chest);
+    inRingNow = throughRing(_camPos, ring.center, ring.radius * 0.85, _chest);
+  }
+  dbg.inRing = inRingNow;
+  if (game.state === 'disguised'){
+    if (inRingNow){
+      game.reveal = Math.min(game.reveal + dt / CFG.revealSeconds, 1);
+      game.mimic.setForm(true); // 輪の中では正体が見える
+      if (now - scanBeepAt > 180){ scanBeepAt = now; scanSound(); }
+      if (game.reveal >= 1) exposeMimic(now);
+    } else {
+      game.reveal = Math.max(game.reveal - dt * 1.6, 0);
+      if (game.mimic) game.mimic.setForm(false);
+    }
+  } else if (game.state === 'exposed'){
+    if (now > game.exposedUntil){ // 逃げ切られた: 擬態に戻る
+      game.state = 'disguised'; game.reveal = 0;
+      game.mimic.setForm(false);
+      game.mimic.marker.visible = false;
+      game.mimic.barBg.visible = false; game.mimic.barFg.visible = false;
+    }
+  } else if (game.state === 'dead'){
+    if (now >= game.respawnAt){
+      dbg.round++;
+      newRound(now);
+    }
+  }
+  syncDbg();
+
+  // --- 歩行者・弾・破片
+  const speedMul = (game.state === 'exposed') ? 1.0 : 1.0;
+  for (const w of walkers){
+    const mul = (w === game.mimic && game.state === 'exposed') ? 1.75 : speedMul;
+    w.update(dt, now, mul);
+    if (w.marker.visible || w.barBg.visible){ // HPバーとマーカーは常にカメラ向き
+      w.barFg.lookAt(_camPos.x, w.barFg.getWorldPosition(_hitV).y, _camPos.z);
+      w.barBg.lookAt(_camPos.x, w.barBg.getWorldPosition(_hitV).y, _camPos.z);
+    }
+  }
+  updateBullets(dt, now);
+  updateBursts(dt);
+
+  if (pcMode){
+    setStatus('PCプレビュー: ラウンド ' + dbg.round + ' / 状態 ' + game.state +
+      ' / 走査 ' + Math.round(game.reveal * 100) + '%' +
+      ' / HP ' + game.hp + ' / 発射 ' + dbg.shots + ' / 命中 ' + dbg.hits + ' / 撃破 ' + dbg.kills +
+      ' / 擬態は ' + (dbg.mimicIdx + 1) + '人目 (PC確認用)');
+  }
+  renderer.render(scene, camera);
+}
+renderer.setAnimationLoop(loop);
+
+// ================= 起動ボタン =================
+$('btnPC').addEventListener('click', () => {
+  initAudio(); pcMode = true;
+  setStatus('PCプレビュー: 自動デモ中（輪が擬態を走査→露呈→霊ガンで射撃）');
+});
+let session = null;
+$('btnAR').addEventListener('click', async () => {
+  initAudio();
+  if (!navigator.xr){ setStatus('このブラウザは WebXR に未対応です'); return; }
+  const init = { optionalFeatures: ['local-floor', 'hand-tracking'] };
+  try { session = await navigator.xr.requestSession('immersive-ar', init); }
+  catch(e){
+    try { session = await navigator.xr.requestSession('immersive-vr', init); }
+    catch(e2){ setStatus('XRセッションを開始できませんでした: ' + e2.message); return; }
+  }
+  pcMode = false; pcRing.visible = false; dummyHand.visible = false;
+  session.addEventListener('end', () => {
+    session = null; panel.visible = false; ringLine.visible = false;
+    setStatus('ARを終了しました。もう一度は「Questで始める」から');
+  });
+  await renderer.xr.setSession(session);
+  setStatus('AR開始: 輪で覗いて擬態を暴き、霊ガンで撃ってください');
+});
+if (!navigator.xr){ $('btnAR').disabled = true; $('btnAR').textContent = 'Questで始める (このブラウザはWebXR未対応)'; }
+setStatus('準備OK。「Questで始める」か「PCプレビュー」を押してください');
+if (new URLSearchParams(location.search).has('pc')){ pcMode = true; }
+</script>
+</body>
+</html>
