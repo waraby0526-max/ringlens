@@ -1,0 +1,418 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
+<title>リングレンズ — 重ねたパネルを覗く (WebXR版)</title>
+<style>
+  html, body { margin:0; padding:0; height:100%; overflow:hidden;
+    font-family:"Hiragino Kaku Gothic ProN","Noto Sans JP",sans-serif; color:#eaf4ff;
+    background:
+      radial-gradient(1200px 700px at 70% 20%, #bfe3ff 0%, rgba(191,227,255,0) 60%),
+      radial-gradient(900px 600px at 20% 80%, #5a4a8c 0%, rgba(90,74,140,0) 55%),
+      linear-gradient(180deg, #2a3555 0%, #3d4a6b 55%, #22283d 100%); }
+  #app { position:fixed; inset:0; }
+  #app canvas { display:block; }
+  #ui { position:fixed; top:14px; left:14px; z-index:10; max-width:min(86vw,400px);
+    background:rgba(10,14,24,.70); border:1px solid rgba(234,244,255,.25); border-radius:12px;
+    padding:12px 14px; backdrop-filter:blur(4px); line-height:1.55; }
+  #ui h1 { font-size:16px; margin:0 0 4px; letter-spacing:.03em; }
+  #ui p { font-size:12.5px; margin:0 0 6px; opacity:.92; }
+  #status { font-size:12.5px; margin-top:6px; color:#bfe3ff; font-variant-numeric:tabular-nums; }
+  .btns { display:flex; flex-wrap:wrap; gap:6px; margin-top:8px; }
+  button { background:#1d4e79; color:#eaf6ff; border:1px solid rgba(255,255,255,.25); border-radius:9px;
+    padding:7px 10px; font-size:12.5px; cursor:pointer; }
+  button:disabled { opacity:.45; cursor:default; }
+  button.sub { background:rgba(255,255,255,.10); color:#eaf4ff; }
+  #hint { position:fixed; left:50%; bottom:16px; transform:translateX(-50%); z-index:10; font-size:12px;
+    background:rgba(10,14,24,.62); padding:7px 12px; border-radius:9px; border:1px solid rgba(234,244,255,.18); }
+</style>
+<script type="importmap">
+{ "imports": {
+  "three": "https://unpkg.com/three@0.160.0/build/three.module.js",
+  "three/addons/": "https://unpkg.com/three@0.160.0/examples/jsm/"
+} }
+</script>
+</head>
+<body>
+<div id="app"></div>
+<div id="ui">
+  <h1>リングレンズ 🕊️ [lens2]</h1>
+  <p>同じ構図の写真パネルを2枚ぴったり重ねてあります（表＝ドレス姿の彫像／裏＝ドレスなしの彫像）。
+  手で<b>輪</b>を作ってパネルを覗くと、<b>輪の中だけ</b>ドレスが消えて下の層が見えます。輪を外すと元に戻ります。</p>
+  <div class="btns">
+    <button id="btnAR">Questで始める (AR)</button>
+    <button id="btnPC" class="sub">PCプレビュー</button>
+  </div>
+  <div id="status">準備中…</div>
+</div>
+<div id="hint">Quest: 両手（or 片手）で輪を作ってパネルを覗く ・ PC: マウスでレンズ移動／放置で自動で動きます</div>
+
+<script type="module">
+import * as THREE from 'three';
+
+const $ = id => document.getElementById(id);
+const statusEl = $('status');
+function setStatus(s){ statusEl.textContent = s; }
+const BUILD = 'lens2';
+const dbg = { build: BUILD, mode: 'boot', lensActive: false, lensUV: null, lensR: 0,
+  ringMode: 'none', texTop: '', texUnder: '', panelW: 0, panelH: 0 };
+window.__lens = dbg;
+
+// ================= Three 基本 =================
+const renderer = new THREE.WebGLRenderer({ antialias: true, alpha: true });
+renderer.setPixelRatio(devicePixelRatio);
+renderer.setSize(innerWidth, innerHeight);
+renderer.setClearColor(0x000000, 0);
+renderer.xr.enabled = true;
+renderer.xr.setReferenceSpaceType('local-floor');
+$('app').appendChild(renderer.domElement);
+
+const scene = new THREE.Scene();
+const camera = new THREE.PerspectiveCamera(68, innerWidth / innerHeight, 0.05, 80);
+camera.position.set(0, 1.35, 0.95);
+scene.add(new THREE.AmbientLight(0xdfeaff, 1.0));
+const floor = new THREE.Mesh(new THREE.PlaneGeometry(12, 12),
+  new THREE.MeshStandardMaterial({ color: 0x2e3650, roughness: 1 }));
+floor.rotation.x = -Math.PI / 2; floor.position.y = 0; scene.add(floor);
+
+addEventListener('resize', () => {
+  camera.aspect = innerWidth / innerHeight; camera.updateProjectionMatrix();
+  renderer.setSize(innerWidth, innerHeight);
+});
+
+// ================= パネル2枚重ね =================
+const PANEL_H = 1.5;
+let panelW = 0.85;
+const panelGroup = new THREE.Group();
+panelGroup.position.set(0, 1.25, -1.15);
+scene.add(panelGroup);
+
+// 背板 (写真より一回り大きい額縁)
+const backboard = new THREE.Mesh(new THREE.PlaneGeometry(panelW + 0.08, PANEL_H + 0.08),
+  new THREE.MeshBasicMaterial({ color: 0x141824 }));
+backboard.position.z = -0.006; backboard.renderOrder = 8;
+panelGroup.add(backboard);
+
+// レンズで穴が開くシェーダー (表パネル用)
+function lensMaterial(){
+  return new THREE.ShaderMaterial({
+    transparent: true, depthWrite: false, side: THREE.DoubleSide,
+    uniforms: {
+      map: { value: null },
+      lensUV: { value: new THREE.Vector2(0.5, 0.5) },
+      lensR: { value: 0.12 },              // パネル面上の実寸 (m)
+      lensOn: { value: 0.0 },
+      sizeM: { value: new THREE.Vector2(panelW, PANEL_H) },
+    },
+    vertexShader: `
+      varying vec2 vUv;
+      void main(){ vUv = uv; gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0); }`,
+    fragmentShader: `
+      uniform sampler2D map; uniform vec2 lensUV; uniform float lensR; uniform float lensOn; uniform vec2 sizeM;
+      varying vec2 vUv;
+      void main(){
+        vec4 c = texture2D(map, vUv);
+        float a = 1.0;
+        if (lensOn > 0.5){
+          float d = length((vUv - lensUV) * sizeM);
+          a = smoothstep(lensR - 0.012, lensR + 0.012, d); // 内側0 (消える) → 外側1
+        }
+        gl_FragColor = vec4(c.rgb, c.a * a);
+        #include <tonemapping_fragment>
+        #include <colorspace_fragment>
+      }`,
+  });
+}
+const underMat = new THREE.MeshBasicMaterial({ transparent: true, side: THREE.DoubleSide, depthWrite: false });
+const topMat = lensMaterial();
+const underPlane = new THREE.Mesh(new THREE.PlaneGeometry(panelW, PANEL_H), underMat);
+underPlane.renderOrder = 9; underPlane.position.z = 0;
+panelGroup.add(underPlane);
+const topPlane = new THREE.Mesh(new THREE.PlaneGeometry(panelW, PANEL_H), topMat);
+topPlane.renderOrder = 10; topPlane.position.z = 0.003;
+panelGroup.add(topPlane);
+
+// レンズ窓の縁 (パネル面上に投影位置を示す輪)
+const edgeGeo = new THREE.BufferGeometry();
+edgeGeo.setAttribute('position', new THREE.BufferAttribute(new Float32Array(49 * 3), 3));
+const edgeLine = new THREE.LineLoop(edgeGeo,
+  new THREE.LineBasicMaterial({ color: 0xff7ad9, depthTest: false, transparent: true }));
+edgeLine.frustumCulled = false; edgeLine.renderOrder = 999; edgeLine.visible = false;
+scene.add(edgeLine);
+
+// 手の輪そのものの表示 (LineLoop・頭向き)
+const ringGeo = new THREE.BufferGeometry();
+ringGeo.setAttribute('position', new THREE.BufferAttribute(new Float32Array(49 * 3), 3));
+const ringLine = new THREE.LineLoop(ringGeo,
+  new THREE.LineBasicMaterial({ color: 0x37e0c8, depthTest: false, transparent: true }));
+ringLine.frustumCulled = false; ringLine.renderOrder = 999; ringLine.visible = false;
+scene.add(ringLine);
+
+// PCプレビュー用の輪 (トーラス)
+const pcRing = new THREE.Mesh(new THREE.TorusGeometry(0.085, 0.007, 10, 40),
+  new THREE.MeshBasicMaterial({ color: 0xff7ad9 }));
+pcRing.visible = false; scene.add(pcRing);
+
+// 状態表示 (XR内でも見える小さな札)
+const noteCanvas = document.createElement('canvas'); noteCanvas.width = 512; noteCanvas.height = 96;
+const noteTex = new THREE.CanvasTexture(noteCanvas);
+const notePlane = new THREE.Mesh(new THREE.PlaneGeometry(0.52, 0.098),
+  new THREE.MeshBasicMaterial({ map: noteTex, transparent: true, depthWrite: false }));
+notePlane.position.set(0, PANEL_H / 2 + 0.11, 0.004); notePlane.renderOrder = 11;
+panelGroup.add(notePlane);
+let noteText = '';
+function drawNote(t){
+  if (t === noteText) return; noteText = t;
+  const g = noteCanvas.getContext('2d');
+  g.clearRect(0, 0, 512, 96);
+  g.fillStyle = 'rgba(8,10,18,0.72)'; g.fillRect(0, 0, 512, 96);
+  g.fillStyle = '#ffe3f4'; g.font = '34px sans-serif'; g.textAlign = 'center'; g.textBaseline = 'middle';
+  g.fillText(t, 256, 50);
+  noteTex.needsUpdate = true;
+}
+drawNote('輪で覗いてみて');
+
+// ---------- テクスチャ (GPT画像。無ければ仮イラストで代替) ----------
+function fallbackTexture(under){
+  const c = document.createElement('canvas'); c.width = 512; c.height = 900;
+  const g = c.getContext('2d');
+  g.fillStyle = '#c9ced6'; g.fillRect(0, 0, 512, 900);
+  g.fillStyle = '#8a5a3b'; g.fillRect(196, 60, 120, 130);            // 髪
+  g.fillStyle = '#f2c9a4'; g.beginPath(); g.arc(256, 150, 52, 0, 7); g.fill(); // 顔
+  g.fillStyle = '#f2c9a4'; g.fillRect(236, 195, 40, 40);              // 首
+  if (!under){
+    g.fillStyle = '#f5f5f5'; g.fillRect(176, 235, 160, 210);          // ブラウス
+    g.fillStyle = '#26355e'; g.beginPath();                            // スカート
+    g.moveTo(186, 445); g.lineTo(326, 445); g.lineTo(350, 640); g.lineTo(162, 640); g.closePath(); g.fill();
+  } else {
+    g.fillStyle = '#f2c9a4'; g.fillRect(186, 235, 140, 210);          // 肌
+    g.fillStyle = '#ffffff'; g.beginPath();                            // ブラ
+    g.moveTo(196, 260); g.lineTo(316, 260); g.lineTo(296, 330); g.lineTo(216, 330); g.closePath(); g.fill();
+    g.fillStyle = '#ffffff'; g.fillRect(206, 430, 100, 55);            // ショーツ
+  }
+  g.fillStyle = '#f2c9a4'; g.fillRect(200, 640, 34, 190); g.fillRect(278, 640, 34, 190); // 脚
+  g.fillStyle = '#f2c9a4'; g.fillRect(140, 245, 30, 190); g.fillRect(342, 245, 30, 190); // 腕
+  const t = new THREE.CanvasTexture(c); t.colorSpace = THREE.SRGBColorSpace;
+  return t;
+}
+function applyAspect(tex){
+  if (tex.image && tex.image.width && tex.image.height){
+    panelW = PANEL_H * tex.image.width / tex.image.height;
+    for (const p of [underPlane, topPlane]){
+      p.geometry.dispose(); p.geometry = new THREE.PlaneGeometry(panelW, PANEL_H);
+    }
+    backboard.geometry.dispose();
+    backboard.geometry = new THREE.PlaneGeometry(panelW + 0.08, PANEL_H + 0.08);
+    topMat.uniforms.sizeM.value.set(panelW, PANEL_H);
+    dbg.panelW = panelW; dbg.panelH = PANEL_H;
+  }
+}
+{
+  const loader = new THREE.TextureLoader();
+  loader.load('lens_under.png',
+    t => { t.colorSpace = THREE.SRGBColorSpace; underMat.map = t; underMat.needsUpdate = true; dbg.texUnder = 'lens_under.png'; },
+    undefined,
+    () => { underMat.map = fallbackTexture(true); underMat.needsUpdate = true; dbg.texUnder = 'fallback'; });
+  loader.load('lens_clothed.png',
+    t => { t.colorSpace = THREE.SRGBColorSpace; topMat.uniforms.map.value = t; topMat.needsUpdate = true; dbg.texTop = 'lens_clothed.png'; applyAspect(t); },
+    undefined,
+    () => { const t = fallbackTexture(false); topMat.uniforms.map.value = t; topMat.needsUpdate = true; dbg.texTop = 'fallback'; applyAspect(t); });
+}
+
+// ================= レンズ投影 =================
+const _cam = new THREE.Vector3(), _dir = new THREE.Vector3(), _hit = new THREE.Vector3(),
+      _n = new THREE.Vector3(), _pw = new THREE.Vector3(), _loc = new THREE.Vector3();
+let smoothUV = null, smoothR = 0.12, lensLostAt = 0;
+function updateLens(camPos, ringCenter, ringRadius, headRight, headUp, now){
+  // カメラ→輪中心のレイをパネル面に当て、その交点をレンズ中心にする (視点依存で正しく覗ける)
+  _dir.copy(ringCenter).sub(camPos);
+  const distRing = _dir.length(); _dir.normalize();
+  panelGroup.getWorldPosition(_pw);
+  _n.set(0, 0, 1).applyQuaternion(panelGroup.quaternion);
+  const denom = _dir.dot(_n);
+  if (Math.abs(denom) < 1e-4){ setLensOff(now); return; }
+  const t = _loc.copy(_pw).sub(camPos).dot(_n) / denom;
+  if (t <= 0){ setLensOff(now); return; }
+  _hit.copy(camPos).addScaledVector(_dir, t);
+  const local = panelGroup.worldToLocal(_hit.clone());
+  const uv = new THREE.Vector2(local.x / panelW + 0.5, local.y / PANEL_H + 0.5);
+  const rPanel = ringRadius * (t / distRing);
+  if (!smoothUV){ smoothUV = uv.clone(); smoothR = rPanel; }
+  else { smoothUV.lerp(uv, 0.4); smoothR += (rPanel - smoothR) * 0.4; }
+  topMat.uniforms.lensUV.value.copy(smoothUV);
+  topMat.uniforms.lensR.value = smoothR;
+  topMat.uniforms.lensOn.value = 1.0;
+  dbg.lensActive = true; dbg.lensUV = [smoothUV.x, smoothUV.y]; dbg.lensR = smoothR;
+  lensLostAt = 0;
+  // 輪の表示 (頭向きの円)
+  const pos = ringGeo.getAttribute('position');
+  for (let i = 0; i < 49; i++){
+    const a = (i / 48) * Math.PI * 2;
+    const px = ringCenter.x + headRight.x * Math.cos(a) * ringRadius + headUp.x * Math.sin(a) * ringRadius;
+    const py = ringCenter.y + headRight.y * Math.cos(a) * ringRadius + headUp.y * Math.sin(a) * ringRadius;
+    const pz = ringCenter.z + headRight.z * Math.cos(a) * ringRadius + headUp.z * Math.sin(a) * ringRadius;
+    pos.setXYZ(i, px, py, pz);
+  }
+  pos.needsUpdate = true; ringLine.visible = true;
+  // パネル面上のレンズ縁
+  const ep = edgeGeo.getAttribute('position');
+  for (let i = 0; i < 49; i++){
+    const a = (i / 48) * Math.PI * 2;
+    const lx = (smoothUV.x - 0.5) * panelW + Math.cos(a) * smoothR;
+    const ly = (smoothUV.y - 0.5) * PANEL_H + Math.sin(a) * smoothR;
+    const wp = panelGroup.localToWorld(new THREE.Vector3(lx, ly, 0.006));
+    ep.setXYZ(i, wp.x, wp.y, wp.z);
+  }
+  ep.needsUpdate = true; edgeLine.visible = true;
+  drawNote('レンズON 🕊️');
+}
+function setLensOff(now){
+  if (!lensLostAt) lensLostAt = now;
+  if (now - lensLostAt > 300){ // 一瞬の途切れは許す
+    topMat.uniforms.lensOn.value = 0.0;
+    dbg.lensActive = false; smoothUV = null;
+    ringLine.visible = false; edgeLine.visible = false;
+    drawNote('輪で覗いてみて');
+  }
+}
+
+// ================= 手の輪 検出 (gum.html の実績ロジック移植) =================
+const _v = {}; for (const k of ['a','b','c','d']) _v[k] = new THREE.Vector3();
+function jointPos(frame, hand, name, refSpace, out){
+  const space = hand.get(name); if (!space) return false;
+  const pose = frame.getJointPose(space, refSpace); if (!pose) return false;
+  out.copy(pose.transform.position); return true;
+}
+function readHand(frame, src, refSpace){
+  if (!src.hand) return null;
+  const h = src.hand, s = {};
+  const ok = jointPos(frame, h, 'thumb-tip', refSpace, _v.a) &&
+             jointPos(frame, h, 'index-finger-tip', refSpace, _v.b) &&
+             jointPos(frame, h, 'index-finger-phalanx-proximal', refSpace, _v.c) &&
+             jointPos(frame, h, 'thumb-phalanx-proximal', refSpace, _v.d);
+  if (!ok) return null;
+  s.thumbTip = _v.a.clone(); s.indexTip = _v.b.clone(); s.indexBase = _v.c.clone(); s.thumbBase = _v.d.clone();
+  return s;
+}
+function fitCircle(pts){
+  const c = new THREE.Vector3(); for (const p of pts) c.add(p); c.divideScalar(pts.length);
+  let r = 0; for (const p of pts) r = Math.max(r, c.distanceTo(p));
+  return { center: c, radius: r };
+}
+function detectRing(frame, session, refSpace){
+  let L = null, R = null;
+  for (const src of session.inputSources){
+    if (!src.hand) continue;
+    const s = readHand(frame, src, refSpace); if (!s) continue;
+    if (src.handedness === 'left') L = s; else if (src.handedness === 'right') R = s;
+  }
+  if (L && R){
+    if (L.thumbTip.distanceTo(R.thumbTip) <= 0.040 && L.indexTip.distanceTo(R.indexTip) <= 0.040){
+      const fc = fitCircle([R.thumbTip, L.thumbTip, R.indexTip, L.indexTip, R.indexBase, L.indexBase, R.thumbBase, L.thumbBase]);
+      const gap = L.thumbTip.clone().add(R.thumbTip).multiplyScalar(0.5)
+        .distanceTo(L.indexTip.clone().add(R.indexTip).multiplyScalar(0.5));
+      if (gap >= 0.06) return { mode: 'two', ...fc };
+    }
+  }
+  for (const H of [R, L]){
+    if (!H) continue;
+    if (H.thumbTip.distanceTo(H.indexTip) <= 0.030){
+      const fc = fitCircle([H.thumbTip, H.indexTip, H.indexBase, H.thumbBase]);
+      return { mode: 'one', ...fc };
+    }
+  }
+  return null;
+}
+
+// ================= 配置 =================
+function placePanelFront(camPos, camDir){
+  const flat = new THREE.Vector3(camDir.x, 0, camDir.z);
+  if (flat.lengthSq() < 1e-6) flat.set(0, 0, -1); flat.normalize();
+  panelGroup.position.copy(camPos).addScaledVector(flat, 1.7);
+  panelGroup.position.y = 1.25;
+  panelGroup.lookAt(camPos.x, 1.25, camPos.z);
+}
+
+// ================= PCプレビュー =================
+let pcMode = false, pcMouseAt = 0, pcMouseNX = 0.5, pcMouseNY = 0.5;
+addEventListener('mousemove', e => {
+  pcMouseNX = e.clientX / innerWidth; pcMouseNY = e.clientY / innerHeight; pcMouseAt = performance.now();
+});
+const _headR = new THREE.Vector3(), _headU = new THREE.Vector3(), _headP = new THREE.Vector3(), _headD = new THREE.Vector3();
+function pcFrame(now){
+  if (!pcMode) return;
+  camera.lookAt(0, 1.25, -1.15);
+  let ox, oy;
+  if (now - pcMouseAt < 4000){ ox = (pcMouseNX - 0.5) * panelW * 0.9; oy = (0.5 - pcMouseNY) * PANEL_H * 0.9; }
+  else { const t = now / 1000; ox = Math.sin(t * 0.55) * panelW * 0.26; oy = Math.sin(t * 0.9 + 1.2) * PANEL_H * 0.22; }
+  pcRing.visible = true;
+  panelGroup.getWorldPosition(_pw);
+  pcRing.position.set(_pw.x + ox, _pw.y + oy, _pw.z + 0.55);
+  pcRing.lookAt(camera.position);
+  camera.getWorldPosition(_headP);
+  _headR.set(1, 0, 0); _headU.set(0, 1, 0);
+  updateLens(_headP, pcRing.position, 0.085, _headR, _headU, now);
+  ringLine.visible = false; // PCではトーラスが輪そのもの
+  dbg.ringMode = 'pc';
+  renderer.render(scene, camera);
+}
+
+// ================= XR =================
+let xrSession = null;
+function xrFrame(time, frame){
+  if (!xrSession) return;
+  const now = performance.now();
+  const refSpace = renderer.xr.getReferenceSpace();
+  const head = renderer.xr.getCamera();
+  head.getWorldPosition(_headP); head.getWorldDirection(_headD);
+  _headR.set(1, 0, 0).applyQuaternion(head.quaternion);
+  _headU.set(0, 1, 0).applyQuaternion(head.quaternion);
+  const det = frame ? detectRing(frame, xrSession, refSpace) : null;
+  if (det){
+    dbg.ringMode = det.mode;
+    updateLens(_headP, det.center, det.radius * 0.75, _headR, _headU, now);
+  } else {
+    dbg.ringMode = 'none';
+    setLensOff(now);
+  }
+  renderer.render(scene, camera);
+}
+
+$('btnPC').addEventListener('click', () => {
+  initAudioResume(); pcMode = true; dbg.mode = 'pc';
+  panelGroup.position.set(0, 1.25, -1.15); panelGroup.lookAt(0, 1.25, 0.95);
+  setStatus('PCプレビュー中: レンズが自動で動きます（マウスでも動かせます）');
+  renderer.setAnimationLoop(pcFrame);
+});
+function initAudioResume(){ try { const a = new (window.AudioContext || window.webkitAudioContext)(); a.resume(); } catch(e) {} }
+
+$('btnAR').addEventListener('click', async () => {
+  initAudioResume();
+  if (!navigator.xr){ setStatus('このブラウザは WebXR に未対応です'); return; }
+  let session = null, kind = 'immersive-ar';
+  const init = { optionalFeatures: ['local-floor', 'hand-tracking'] };
+  try { session = await navigator.xr.requestSession('immersive-ar', init); }
+  catch(e){
+    try { session = await navigator.xr.requestSession('immersive-vr', init); kind = 'immersive-vr'; }
+    catch(e2){ setStatus('XRセッションを開始できませんでした: ' + e2.message); return; }
+  }
+  xrSession = session; pcMode = false; pcRing.visible = false; dbg.mode = 'xr-' + kind;
+  session.addEventListener('end', () => {
+    xrSession = null; renderer.setAnimationLoop(null);
+    ringLine.visible = false; edgeLine.visible = false;
+    setStatus('ARを終了しました。もう一度は「Questで始める」から');
+  });
+  await renderer.xr.setSession(session);
+  const head = renderer.xr.getCamera();
+  head.getWorldPosition(_headP); head.getWorldDirection(_headD);
+  placePanelFront(_headP, _headD);
+  setStatus(kind === 'immersive-ar' ? 'AR開始: 正面のパネルを輪で覗いてください' : 'VR開始: 正面のパネルを輪で覗いてください');
+  renderer.setAnimationLoop(xrFrame);
+});
+
+setStatus('準備OK。QuestかPCプレビューを選んでください');
+dbg.mode = 'idle';
+</script>
+</body>
+</html>
