@@ -11,7 +11,7 @@
 - `portal.html` — 輪ポータル (仮想ルーム＋裏世界ハント)
 - `ud_passthrough.html` — 裏世界パススルー
 - `mimic.html` — 擬態ハンター (輪で暴く)
-- `reigan_target.html` — 霊ガン的当て (照準調整用。本体と同じ判定・補正、着弾記録と推奨補正値)
+- `reigan_target.html` — 霊ガン的当て (照準調整用。本体と同じ判定・補正、着弾記録と推奨補正値、骨格ハンド表示、Quest上調整モード [target2])
 - `room_movie.mp4` / `monster.glb` — portal / ud_passthrough 用素材
 - `ring_index.html` — ページ一覧
 

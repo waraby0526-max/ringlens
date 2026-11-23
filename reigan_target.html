@@ -43,8 +43,8 @@
 <body>
 <div id="app"></div>
 <div id="ui">
-  <h1>霊ガン的当て 🎯 [target1]</h1>
-  <p>霊ガン本体と<b>同じ指鉄砲判定・同じ発射・同じ照準補正</b>で、動かない的を撃つ調整専用ページ。的の中心を狙って何発か撃つと、着弾の偏りから<b>推奨の補正値</b>を出します。補正スライダーはARに入る前にここで合わせてください（値はこのページ内だけに効きます。本体への反映は推奨値を教えてくれればこっちでやります）。</p>
+  <h1>霊ガン的当て 🎯 [target2]</h1>
+  <p>霊ガン本体と<b>同じ指鉄砲判定・同じ発射・同じ照準補正</b>で、動かない的を撃つ調整専用ページ。手を出すと<b>手の形（骨格）</b>がそのまま表示されます（人差し指=水色、親指=黄色）。的の中心を狙って何発か撃つと、着弾の偏りから<b>推奨の補正値</b>を出します。<b>Quest上での補正</b>: 両手のひらを1秒見せると調整モードに入り、親指・突き出しで補正値をその場で変えられます。スライダーでも変更可（値はこのページ内だけに効きます。本体への反映は推奨値を教えてくれればこっちでやります）。</p>
   <div class="btns">
     <button id="btnAR">Questで始める (AR)</button>
     <button id="btnPC" class="sub">PCプレビュー</button>
@@ -63,7 +63,7 @@
   </div>
   <div id="status">準備中…</div>
 </div>
-<div id="hint">Quest: 指鉄砲で溜め → 親指を立てて発射（突き出し発射も可） ・ PCプレビュー: クリックした場所へ撃ちます（自動デモも流れます）</div>
+<div id="hint">Quest: 指鉄砲で溜め → 親指を立てて発射 ・ 両手ひら1秒で調整モード（右親指=左右+0.5°／左親指=左右-0.5°／右突き出し=上下+0.5°／左突き出し=上下-0.5°／両親指同時=推奨値を適用） ・ PCプレビュー: クリックした場所へ撃ちます</div>
 
 <script type="module">
 import * as THREE from 'three';
@@ -71,8 +71,8 @@ import * as THREE from 'three';
 const $ = id => document.getElementById(id);
 const statusEl = $('status');
 function setStatus(s){ statusEl.textContent = s; }
-const BUILD = 'target1';
-const dbg = { build: BUILD, mode: 'boot', shots: 0, hits: 0, score: 0,
+const BUILD = 'target2';
+const dbg = { build: BUILD, mode: 'boot', shots: 0, hits: 0, score: 0, adjMode: false, yaw: 8, pitch: 0,
   impacts: [], meanX: 0, meanY: 0, sugYawR: null, sugYawL: null, sugPitch: null };
 window.__target = dbg;
 
@@ -514,6 +514,132 @@ function stepGun(gun, frame, hand, refSpace, dt, now, handedness){
   gun.setHum(gun.charge > 0.02, gun.charge);
 }
 
+// ================= 手の形 (骨格ハンド表示) [target2] =================
+// WebXRの全関節に球、骨にシリンダーを置いて実物の手に重ねる。
+// 人差し指チェーンは水色、親指チェーンは黄色、その他は肌色半透明。
+const JOINT_NAMES = [
+  'wrist',
+  'thumb-metacarpal', 'thumb-phalanx-proximal', 'thumb-phalanx-distal', 'thumb-tip',
+  'index-finger-metacarpal', 'index-finger-phalanx-proximal', 'index-finger-phalanx-intermediate', 'index-finger-phalanx-distal', 'index-finger-tip',
+  'middle-finger-metacarpal', 'middle-finger-phalanx-proximal', 'middle-finger-phalanx-intermediate', 'middle-finger-phalanx-distal', 'middle-finger-tip',
+  'ring-finger-metacarpal', 'ring-finger-phalanx-proximal', 'ring-finger-phalanx-intermediate', 'ring-finger-phalanx-distal', 'ring-finger-tip',
+  'pinky-finger-metacarpal', 'pinky-finger-phalanx-proximal', 'pinky-finger-phalanx-intermediate', 'pinky-finger-phalanx-distal', 'pinky-finger-tip',
+];
+const BONE_PAIRS = [];
+for (const chain of ['thumb', 'index-finger', 'middle-finger', 'ring-finger', 'pinky-finger']){
+  const names = JOINT_NAMES.filter(n => n.startsWith(chain));
+  BONE_PAIRS.push(['wrist', names[0]]);
+  for (let i = 0; i + 1 < names.length; i++) BONE_PAIRS.push([names[i], names[i + 1]]);
+}
+class HandViz {
+  constructor(){
+    this.group = new THREE.Group(); this.group.visible = false; scene.add(this.group);
+    this.spheres = {};
+    const matSkin = new THREE.MeshBasicMaterial({ color: 0xf5d0a9, transparent: true, opacity: 0.85, depthWrite: false });
+    const matIndex = new THREE.MeshBasicMaterial({ color: 0x38bdf8, transparent: true, opacity: 0.95, depthWrite: false });
+    const matThumb = new THREE.MeshBasicMaterial({ color: 0xfacc15, transparent: true, opacity: 0.95, depthWrite: false });
+    for (const name of JOINT_NAMES){
+      const mat = name.startsWith('index-finger') ? matIndex : (name.startsWith('thumb') ? matThumb : matSkin);
+      const s = new THREE.Mesh(new THREE.SphereGeometry(name.endsWith('tip') ? 0.0095 : 0.0075, 10, 8), mat);
+      s.frustumCulled = false; s.renderOrder = 998;
+      this.group.add(s); this.spheres[name] = s;
+    }
+    this.bones = [];
+    const boneMat = new THREE.MeshBasicMaterial({ color: 0xf5d0a9, transparent: true, opacity: 0.55, depthWrite: false });
+    for (const [a, b] of BONE_PAIRS){
+      const cyl = new THREE.Mesh(new THREE.CylinderGeometry(0.0055, 0.0055, 1, 6), boneMat);
+      cyl.frustumCulled = false; cyl.renderOrder = 997;
+      this.group.add(cyl); this.bones.push({ cyl, a, b });
+    }
+    this.pos = {};
+    for (const name of JOINT_NAMES) this.pos[name] = new THREE.Vector3();
+    this.seen = {};
+  }
+  update(frame, hand, refSpace){
+    let any = false;
+    for (const name of JOINT_NAMES){
+      const ok = jointPos(frame, hand, name, refSpace, this.pos[name]);
+      this.seen[name] = ok;
+      this.spheres[name].visible = ok;
+      if (ok){ this.spheres[name].position.copy(this.pos[name]); any = true; }
+    }
+    const up = new THREE.Vector3(0, 1, 0), mid = new THREE.Vector3(), dir = new THREE.Vector3();
+    for (const { cyl, a, b } of this.bones){
+      if (!this.seen[a] || !this.seen[b]){ cyl.visible = false; continue; }
+      cyl.visible = true;
+      mid.copy(this.pos[a]).add(this.pos[b]).multiplyScalar(0.5);
+      dir.copy(this.pos[b]).sub(this.pos[a]);
+      const len = dir.length();
+      cyl.position.copy(mid);
+      cyl.scale.set(1, Math.max(len, 0.001), 1);
+      if (len > 1e-5) cyl.quaternion.setFromUnitVectors(up, dir.normalize());
+    }
+    this.group.visible = any;
+    return any;
+  }
+  hide(){ this.group.visible = false; }
+}
+const handViz = { left: new HandViz(), right: new HandViz() };
+
+// ================= 調整モード (Quest上で補正) [target2] =================
+// 両手ひら (全指が伸びている) を1秒見せる → 調整モード ON/OFF。
+// 調整モード中は発射しない。操作:
+//   右手の親指を立てる = 左右 +0.5° / 左手の親指を立てる = 左右 -0.5°
+//   右手を突き出す = 上下 +0.5° / 左手を突き出す = 上下 -0.5°
+//   両手の親指を同時に立てる = 推奨値を適用
+let adjMode = false, palmSince = null, adjToggleCoolUntil = 0, adjActUntil = 0, adjMsg = '';
+function readPalm(frame, hand, refSpace){
+  for (const f of ['index-finger', 'middle-finger', 'ring-finger', 'pinky-finger']){
+    if (!jointPos(frame, hand, f + '-phalanx-proximal', refSpace, _v.c)) return false;
+    if (!jointPos(frame, hand, f + '-tip', refSpace, _v.d)) return false;
+    if (_v.d.distanceTo(_v.c) <= 0.065) return false;
+  }
+  return true;
+}
+function syncAdjUI(){
+  $('adjYaw').value = CFG.aimYawDeg; $('adjYawVal').textContent = CFG.aimYawDeg.toFixed(1) + '°';
+  $('adjPitch').value = CFG.aimPitchDeg; $('adjPitchVal').textContent = CFG.aimPitchDeg.toFixed(1) + '°';
+  dbg.yaw = CFG.aimYawDeg; dbg.pitch = CFG.aimPitchDeg; dbg.adjMode = adjMode;
+}
+function applySuggestion(){
+  const yaws = [];
+  if (dbg.sugYawR !== null) yaws.push(dbg.sugYawR);
+  if (dbg.sugYawL !== null) yaws.push(dbg.sugYawL);
+  if (!yaws.length){ adjMsg = '推奨値がまだ無い (片手3発から)'; return; }
+  CFG.aimYawDeg = +(yaws.reduce((s, v) => s + v, 0) / yaws.length).toFixed(1);
+  if (dbg.sugPitch !== null) CFG.aimPitchDeg = dbg.sugPitch;
+  adjMsg = '推奨値を適用: 左右 ' + CFG.aimYawDeg.toFixed(1) + '° / 上下 ' + CFG.aimPitchDeg.toFixed(1) + '°';
+  syncAdjUI(); refreshStatus();
+  sweep(660, 990, 0.18, 0.18);
+}
+// 調整モード中の1手分: 発射せず、親指エッジと突き出しをイベントとして返す
+function stepAdj(gun, frame, hand, refSpace, dt, now){
+  gun.why = readGunWhy(frame, hand, refSpace);
+  const hasAim = readAim(frame, hand, refSpace);
+  if (hasAim) applyAimCorrection(gun);
+  const thumbWasUp = gun.thumbUp;
+  const thumbNowUp = readThumbUp(gun, frame, hand, refSpace);
+  const ev = { thumbEdge: thumbNowUp && !thumbWasUp, thrust: false };
+  if (jointPos(frame, hand, 'wrist', refSpace, _wristV)){
+    if (gun.lastWrist && dt > 0){
+      gun.vel.copy(_wristV).sub(gun.lastWrist).divideScalar(dt);
+      if (hasAim && gun.vel.dot(_aim) > CFG.thrustSpeed) ev.thrust = true;
+    }
+    if (!gun.lastWrist) gun.lastWrist = new THREE.Vector3();
+    gun.lastWrist.copy(_wristV);
+  }
+  gun.charge = 0;
+  if (hasAim){
+    gun.orb.visible = true;
+    gun.orb.position.copy(_tip).addScaledVector(_aim, 0.015);
+    gun.orb.scale.setScalar(0.8);
+    for (const [ray, dir] of [[gun.ray, _aim], [gun.rayRaw, _aimRaw]]){
+      ray.visible = true; ray.position.copy(_tip); ray.lookAt(_tip.clone().add(dir));
+    }
+  } else gun.hide();
+  return ev;
+}
+
 // ================= XR内ステータスパネル =================
 const panelCanvas = document.createElement('canvas');
 panelCanvas.width = 640; panelCanvas.height = 300;
@@ -529,6 +655,26 @@ function drawPanel(now){
   g.clearRect(0, 0, 640, 300);
   g.fillStyle = 'rgba(0,0,0,0.62)'; g.fillRect(0, 0, 640, 300);
   g.font = '27px sans-serif'; g.textBaseline = 'top';
+  if (adjMode){
+    g.fillStyle = '#facc15'; g.font = 'bold 32px sans-serif';
+    g.fillText('🛠 調整モード (発射しません)', 22, 14);
+    g.fillStyle = '#ffffff'; g.font = '29px sans-serif';
+    g.fillText('左右補正 ' + CFG.aimYawDeg.toFixed(1) + '° / 上下補正 ' + CFG.aimPitchDeg.toFixed(1) + '°', 22, 62);
+    g.font = '24px sans-serif'; g.fillStyle = '#bfe3ff';
+    g.fillText('右親指: 左右+0.5°  左親指: 左右-0.5°', 22, 108);
+    g.fillText('右突き出し: 上下+0.5°  左突き出し: 上下-0.5°', 22, 142);
+    g.fillText('両親指同時: 推奨値を適用', 22, 176);
+    if (dbg.sugYawR !== null || dbg.sugYawL !== null){
+      g.fillStyle = '#fde68a';
+      g.fillText('推奨: ' + (dbg.sugYawR !== null ? '右 左右' + dbg.sugYawR.toFixed(1) + '° ' : '') +
+        (dbg.sugYawL !== null ? '左 左右' + dbg.sugYawL.toFixed(1) + '° ' : '') +
+        (dbg.sugPitch !== null ? '上下' + dbg.sugPitch.toFixed(1) + '°' : ''), 22, 210);
+    }
+    g.fillStyle = '#fda4af';
+    g.fillText(adjMsg || '両手ひら1秒で通常モードへ戻る', 22, 248);
+    panelTex.needsUpdate = true;
+    return;
+  }
   const line = (gun, label, y) => {
     g.fillStyle = gun.charge > 0 ? '#7dd3fc' : '#ffffff';
     const st = gun.why === 'OK' ? ('溜め ' + Math.round(gun.charge * 100) + '%') : '指鉄砲: ' + gun.why;
@@ -540,6 +686,8 @@ function drawPanel(now){
   lines.forEach((s, i) => g.fillText(s, 22, 108 + i * 34));
   g.fillStyle = '#bfe3ff';
   g.fillText('補正: 左右 ' + CFG.aimYawDeg.toFixed(1) + '° / 上下 ' + CFG.aimPitchDeg.toFixed(1) + '°', 22, 108 + lines.length * 34);
+  g.fillStyle = '#94a3b8'; g.font = '22px sans-serif';
+  g.fillText('両手ひら1秒で調整モード', 22, 108 + lines.length * 34 + 32);
   panelTex.needsUpdate = true;
 }
 const _fwd2 = new THREE.Vector3(), _camPos3 = new THREE.Vector3();
@@ -572,16 +720,59 @@ function loop(t, frame){
     const session = renderer.xr.getSession();
     const refSpace = renderer.xr.getReferenceSpace();
     const seen = { left: false, right: false };
+    const hands = {};
     for (const src of session.inputSources){
       if (!src.hand) continue;
-      const gun = guns[src.handedness];
-      if (!gun) continue;
+      if (!guns[src.handedness]) continue;
       seen[src.handedness] = true;
-      stepGun(gun, frame, src.hand, refSpace, dt, now, src.handedness);
+      hands[src.handedness] = src.hand;
+      handViz[src.handedness].update(frame, src.hand, refSpace); // 手の形を表示
     }
-    for (const k of ['left', 'right']) if (!seen[k]){ guns[k].why = '見えない'; guns[k].charge = 0; guns[k].hide(); }
+    // 両手ひら1秒で調整モード ON/OFF
+    const bothPalm = hands.left && hands.right &&
+      readPalm(frame, hands.left, refSpace) && readPalm(frame, hands.right, refSpace);
+    if (bothPalm){
+      if (palmSince === null) palmSince = now;
+      if (now - palmSince > 1000 && now > adjToggleCoolUntil){
+        adjMode = !adjMode;
+        adjToggleCoolUntil = now + 1600; palmSince = null;
+        adjMsg = adjMode ? '調整モード開始' : '';
+        syncAdjUI();
+        sweep(adjMode ? 520 : 880, adjMode ? 880 : 520, 0.2, 0.18);
+        if (!adjMode) refreshStatus();
+      }
+    } else palmSince = null;
+    if (adjMode){
+      const ev = {};
+      for (const k of ['left', 'right']){
+        if (hands[k]) ev[k] = stepAdj(guns[k], frame, hands[k], refSpace, dt, now);
+        else { guns[k].hide(); ev[k] = { thumbEdge: false, thrust: false }; }
+      }
+      if (now > adjActUntil){
+        if (ev.right.thumbEdge && ev.left.thumbEdge){
+          applySuggestion(); adjActUntil = now + 500;
+        } else if (ev.right.thumbEdge){
+          CFG.aimYawDeg = Math.min(20, +(CFG.aimYawDeg + 0.5).toFixed(1));
+          adjMsg = '左右補正 → ' + CFG.aimYawDeg.toFixed(1) + '°'; adjActUntil = now + 350; syncAdjUI(); sweep(700, 900, 0.1, 0.14);
+        } else if (ev.left.thumbEdge){
+          CFG.aimYawDeg = Math.max(0, +(CFG.aimYawDeg - 0.5).toFixed(1));
+          adjMsg = '左右補正 → ' + CFG.aimYawDeg.toFixed(1) + '°'; adjActUntil = now + 350; syncAdjUI(); sweep(700, 900, 0.1, 0.14);
+        } else if (ev.right.thrust){
+          CFG.aimPitchDeg = Math.min(15, +(CFG.aimPitchDeg + 0.5).toFixed(1));
+          adjMsg = '上下補正 → ' + CFG.aimPitchDeg.toFixed(1) + '°'; adjActUntil = now + 350; syncAdjUI(); sweep(500, 700, 0.1, 0.14);
+        } else if (ev.left.thrust){
+          CFG.aimPitchDeg = Math.max(-15, +(CFG.aimPitchDeg - 0.5).toFixed(1));
+          adjMsg = '上下補正 → ' + CFG.aimPitchDeg.toFixed(1) + '°'; adjActUntil = now + 350; syncAdjUI(); sweep(500, 700, 0.1, 0.14);
+        }
+      }
+    } else {
+      for (const k of ['left', 'right']){
+        if (hands[k]) stepGun(guns[k], frame, hands[k], refSpace, dt, now, k);
+      }
+    }
+    for (const k of ['left', 'right']) if (!seen[k]){ guns[k].why = '見えない'; guns[k].charge = 0; guns[k].hide(); handViz[k].hide(); }
     panel.visible = true; drawPanel(now); placePanel();
-    dbg.mode = 'xr';
+    dbg.mode = adjMode ? 'xr-adj' : 'xr';
   } else if (pcMode){
     pcCycle += dt;
     target.group.getWorldPosition(_pcTarget);
@@ -667,6 +858,8 @@ $('btnAR').addEventListener('click', async () => {
   pcMode = false; dummyHand.visible = false;
   session.addEventListener('end', () => {
     session = null; panel.visible = false;
+    handViz.left.hide(); handViz.right.hide();
+    adjMode = false; syncAdjUI();
     refreshStatus();
   });
   await renderer.xr.setSession(session);
@@ -674,6 +867,7 @@ $('btnAR').addEventListener('click', async () => {
   setStatus('AR開始: 的は正面に固定しました。中心を狙って撃ってください');
 });
 if (!navigator.xr){ $('btnAR').disabled = true; $('btnAR').textContent = 'Questで始める (このブラウザはWebXR未対応)'; }
+syncAdjUI();
 refreshStatus();
 if (new URLSearchParams(location.search).has('pc')){
   pcMode = true; placeTarget();
