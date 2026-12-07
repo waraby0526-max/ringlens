@@ -1,0 +1,253 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+<title>図書館の箱庭</title>
+<style>
+  * { margin: 0; padding: 0; box-sizing: border-box; }
+  html, body {
+    width: 100%; height: 100%; overflow: hidden;
+    background: radial-gradient(ellipse at 50% 40%, #33291f 0%, #20180f 55%, #120d08 100%);
+    font-family: "Hiragino Maru Gothic ProN", "Hiragino Sans", "Noto Sans JP", sans-serif;
+    color: #f3e9dc;
+    -webkit-tap-highlight-color: transparent;
+  }
+  #app { position: fixed; inset: 0; }
+  canvas { display: block; }
+  header {
+    position: fixed; top: 0; left: 0; right: 0;
+    padding: 14px 18px 10px;
+    display: flex; align-items: baseline; gap: 12px;
+    pointer-events: none; z-index: 5;
+    background: linear-gradient(to bottom, rgba(20,14,10,.55), rgba(20,14,10,0));
+  }
+  header h1 { font-size: 20px; font-weight: 600; letter-spacing: .12em; text-shadow: 0 2px 8px rgba(0,0,0,.6); }
+  header p { font-size: 12px; color: #d8c6ac; letter-spacing: .05em; text-shadow: 0 1px 6px rgba(0,0,0,.6); }
+  footer {
+    position: fixed; left: 0; right: 0; bottom: 0;
+    padding: 10px 18px 14px;
+    text-align: center; font-size: 12px; color: #c9b394;
+    pointer-events: none; z-index: 5;
+    text-shadow: 0 1px 6px rgba(0,0,0,.7);
+  }
+  body.clean header, body.clean footer { display: none; }
+  #loading {
+    position: fixed; inset: 0; z-index: 10;
+    display: flex; flex-direction: column; align-items: center; justify-content: center;
+    gap: 16px;
+    background: radial-gradient(ellipse at 50% 40%, #33291f 0%, #20180f 55%, #120d08 100%);
+    transition: opacity .6s ease;
+  }
+  #loading.done { opacity: 0; pointer-events: none; }
+  #loading .msg { font-size: 14px; letter-spacing: .1em; color: #e8d9c3; }
+  #loading .bar { width: min(260px, 70vw); height: 6px; border-radius: 3px; background: rgba(255,255,255,.12); overflow: hidden; }
+  #loading .bar > div { height: 100%; width: 0%; background: linear-gradient(90deg, #d9a05b, #f0c98a); border-radius: 3px; transition: width .3s ease; }
+  #loading .pct { font-size: 12px; color: #bfa987; }
+  #error { position: fixed; inset: 0; z-index: 11; display: none; align-items: center; justify-content: center; padding: 24px; text-align: center; background: rgba(23,18,14,.92); }
+  #error .box { max-width: 420px; padding: 24px 22px; border-radius: 14px; background: #2e241c; border: 1px solid #574434; font-size: 14px; line-height: 1.8; color: #f0e2cd; }
+  #error .box b { color: #f0c98a; }
+</style>
+</head>
+<body>
+<div id="app"></div>
+<header>
+  <h1>図書館の箱庭</h1>
+  <p>雪の日の、小さな図書館。</p>
+</header>
+<footer>ドラッグで回転 ／ ホイール・ピンチでズーム ／ 二本指・右ドラッグで移動</footer>
+<div id="loading">
+  <div class="msg">箱庭を組み立てています…</div>
+  <div class="bar"><div id="barFill"></div></div>
+  <div class="pct" id="pctText">0%</div>
+</div>
+<div id="error"><div class="box"><b>読み込みに失敗しました</b><br><span id="errorText">モデルを読み込めませんでした。通信環境を確認して、ページを再読み込みしてください。</span></div></div>
+
+<script type="importmap">
+{
+  "imports": {
+    "three": "./vendor/three.module.js",
+    "three/addons/": "./vendor/"
+  }
+}
+</script>
+
+<script type="module">
+import * as THREE from 'three';
+import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
+import { DRACOLoader } from 'three/addons/loaders/DRACOLoader.js';
+import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
+
+const params = new URLSearchParams(location.search);
+if (params.get('clean') === '1') document.body.classList.add('clean');
+
+const app = document.getElementById('app');
+const barFill = document.getElementById('barFill');
+const pctText = document.getElementById('pctText');
+const loadingEl = document.getElementById('loading');
+const errorEl = document.getElementById('error');
+const errorText = document.getElementById('errorText');
+
+function showError(detail) {
+  if (detail) errorText.textContent = detail;
+  loadingEl.classList.add('done');
+  errorEl.style.display = 'flex';
+}
+
+const renderer = new THREE.WebGLRenderer({ antialias: true, alpha: true });
+renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
+renderer.setSize(window.innerWidth, window.innerHeight);
+renderer.outputColorSpace = THREE.SRGBColorSpace;
+renderer.toneMapping = THREE.ACESFilmicToneMapping;
+renderer.toneMappingExposure = 1.25;
+app.appendChild(renderer.domElement);
+
+const scene = new THREE.Scene();
+scene.fog = new THREE.Fog(0x20180f, 8, 18);
+
+const camera = new THREE.PerspectiveCamera(40, window.innerWidth / window.innerHeight, 0.1, 100);
+const VIEWS = {
+  front:  { pos: [0.30, 0.55, 3.1], tgt: [0, -0.05, 0] },
+  left34: { pos: [-2.0, 1.0, 2.4],  tgt: [0, -0.05, 0] },
+  right34:{ pos: [2.0, 1.0, 2.4],   tgt: [0, -0.05, 0] },
+  top:    { pos: [0.0, 3.2, 1.2],   tgt: [0, -0.3, 0] },
+  close:  { pos: [0.15, 0.35, 1.6], tgt: [0, -0.15, 0.1] },
+  back34: { pos: [-1.6, 1.2, -2.2], tgt: [0, -0.1, -0.1] },
+  lib:    { pos: [0.9, 0.15, 1.1],  tgt: [0.1, -0.2, -0.36] },
+  rin:    { pos: [-1.0, 0.05, 1.2], tgt: [-0.32, -0.2, 0.14] },
+};
+const view = VIEWS[params.get('view')] || VIEWS.front;
+camera.position.set(...view.pos);
+
+const controls = new OrbitControls(camera, renderer.domElement);
+controls.target.set(...view.tgt);
+controls.enableDamping = true;
+controls.dampingFactor = 0.06;
+controls.minDistance = 0.8;
+controls.maxDistance = 7;
+controls.maxPolarAngle = Math.PI * 0.62;
+controls.update();
+
+// ---------- lighting（雪の日の図書館：暖かいランプ＋窓からの冷たい光） ----------
+scene.add(new THREE.HemisphereLight(0xffe6c4, 0x4a3423, 0.55));
+scene.add(new THREE.AmbientLight(0xffd9a8, 0.35));
+
+const key = new THREE.DirectionalLight(0xffd9ae, 1.1);
+key.position.set(2.5, 3.5, 3.0);
+scene.add(key);
+
+const fill = new THREE.DirectionalLight(0xbfd0ff, 0.35);
+fill.position.set(-3, 1.5, 2);
+scene.add(fill);
+
+// 窓からの冷たい雪明かり（奥から）
+const windowLight = new THREE.DirectionalLight(0xcfe0ff, 0.5);
+windowLight.position.set(-0.5, 2.0, -3.0);
+scene.add(windowLight);
+
+// ランプの暖かい点光源
+const lamp = new THREE.PointLight(0xffb45e, 6, 4.5, 1.6);
+lamp.position.set(0, 0.55, 0.1);
+scene.add(lamp);
+const lamp2 = new THREE.PointLight(0xff9d45, 3, 3.5, 1.6);
+lamp2.position.set(-0.6, 0.35, -0.5);
+scene.add(lamp2);
+
+// テーブル下からの柔らかい跳ね返り光
+const bounce = new THREE.PointLight(0xffd9b0, 1.0, 2.5, 1.6);
+bounce.position.set(0.15, -0.58, 0.62);
+scene.add(bounce);
+
+// ---------- loaders ----------
+const manager = new THREE.LoadingManager();
+manager.onProgress = (url, loaded, total) => {
+  const pct = total > 0 ? Math.round((loaded / total) * 100) : 0;
+  barFill.style.width = pct + '%';
+  pctText.textContent = pct + '%';
+};
+manager.onError = (url) => console.error('読み込みエラー:', url);
+
+const dracoLoader = new DRACOLoader(manager);
+dracoLoader.setDecoderPath('./vendor/draco/');
+dracoLoader.setDecoderConfig({ type: 'wasm' });
+
+const gltfLoader = new GLTFLoader(manager);
+gltfLoader.setDRACOLoader(dracoLoader);
+
+// ---------- 配置 ----------
+// 測定値（room scale 1）: 室内フロア y=-0.623 / テーブル上面 y=-0.30, 中心(-0.02, 0.14)
+// 人形 minY=-0.951, 司書 minY=-0.949。posY = floor - minY*scale で接地。
+const MODELS = [
+  { name: 'room',      url: 'models_lite/miniature_library_room_diorama.glb',      position: [0, 0, 0],               scale: 1,    rotY: 0 },
+  { name: 'rin',       url: 'models_lite/miniature_doll_rin_seated.glb',           position: [-0.32, -0.271, 0.14],    scale: 0.37, rotY: THREE.MathUtils.degToRad(63) },
+  { name: 'shiro',     url: 'models_lite/miniature_doll_shiro_seated.glb',         position: [0.26, -0.271, 0.14],     scale: 0.37, rotY: THREE.MathUtils.degToRad(-63) },
+  { name: 'librarian', url: 'models_lite/miniature_doll_librarian_standing.glb',   position: [0.10, -0.167, -0.36],    scale: 0.48, rotY: THREE.MathUtils.degToRad(180) },
+];
+
+const root = new THREE.Group();
+scene.add(root);
+
+let loadedCount = 0;
+const failed = [];
+
+function onAllSettled() {
+  if (failed.length === MODELS.length) {
+    showError('モデルを読み込めませんでした。通信環境を確認して、ページを再読み込みしてください。');
+    return;
+  }
+  if (failed.length > 0) console.warn('一部のモデルを読み込めませんでした:', failed.join(', '));
+  barFill.style.width = '100%';
+  pctText.textContent = '100%';
+  setTimeout(() => loadingEl.classList.add('done'), 250);
+  window.__modelsReady = true;
+  document.title = 'READY';
+}
+
+for (const m of MODELS) {
+  gltfLoader.load(
+    m.url,
+    (gltf) => {
+      const obj = gltf.scene;
+      obj.position.set(m.position[0], m.position[1], m.position[2]);
+      obj.scale.setScalar(m.scale);
+      obj.rotation.y = m.rotY;
+      root.add(obj);
+      loadedCount++;
+      if (loadedCount + failed.length === MODELS.length) onAllSettled();
+    },
+    undefined,
+    (err) => {
+      console.error(m.name + ' の読み込みに失敗:', err);
+      failed.push(m.name);
+      if (loadedCount + failed.length === MODELS.length) onAllSettled();
+    }
+  );
+}
+
+setTimeout(() => {
+  if (loadedCount === 0 && failed.length === 0) {
+    showError('読み込みに時間がかかっています。通信環境を確認して、ページを再読み込みしてください。');
+  }
+}, 60000);
+
+const stillMode = params.get('still') === '1';
+let framesAfterLoad = 0;
+function animate() {
+  controls.update();
+  renderer.render(scene, camera);
+  // still mode: keep looping until the models are in, then render a few
+  // frames (let damping settle) and stop, so a headless screenshot can
+  // capture a finished frame instead of a busy loop.
+  if (stillMode && window.__modelsReady) framesAfterLoad++;
+  if (!stillMode || !window.__modelsReady || framesAfterLoad < 8) requestAnimationFrame(animate);
+}
+animate();
+
+window.addEventListener('resize', () => {
+  camera.aspect = window.innerWidth / window.innerHeight;
+  camera.updateProjectionMatrix();
+  renderer.setSize(window.innerWidth, window.innerHeight);
+});
+</script>
+</body>
+</html>
