@@ -162,10 +162,10 @@ scene.add(bounce);
 
 // 下からの明かり（2026-12-08追加）：床近く・正面手前から2人の顔へ
 // 暖かい弱いアップライトを凛・シロの正面下に1灯ずつ。顔が白飛びしないよう控えめに。
-const uplightRin = new THREE.PointLight(0xffc98a, 2.0, 2.0, 1.6);
+const uplightRin = new THREE.PointLight(0xffc98a, 1.2, 2.0, 1.6);
 uplightRin.position.set(-0.30, -0.52, 0.75);
 scene.add(uplightRin);
-const uplightShiro = new THREE.PointLight(0xffc98a, 2.0, 2.0, 1.6);
+const uplightShiro = new THREE.PointLight(0xffc98a, 1.2, 2.0, 1.6);
 uplightShiro.position.set(0.28, -0.52, 0.75);
 scene.add(uplightShiro);
 
